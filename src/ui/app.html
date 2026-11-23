@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Antigravity 用量与缓存</title>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="topbar-title">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <div>
+            <h1>Antigravity 用量与缓存</h1>
+            <p class="subtitle" id="meta-line">正在读取本地会话库...</p>
+          </div>
+        </div>
+        <div class="topbar-controls">
+          <div class="seg" role="group" aria-label="时间范围">
+            <button class="seg-btn" data-range="today">今日</button>
+            <button class="seg-btn active" data-range="7d">7 天</button>
+            <button class="seg-btn" data-range="30d">30 天</button>
+            <button class="seg-btn" data-range="all">全部</button>
+          </div>
+          <label class="toggle-chip">
+            <input type="checkbox" id="toggle-subagents" checked />
+            <span>含子 Agent</span>
+          </label>
+          <button class="btn-ghost" id="btn-refresh" title="重新扫描">刷新</button>
+        </div>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab-btn active" data-tab="overview">总览</button>
+        <button class="tab-btn" data-tab="cache">缓存诊断</button>
+        <button class="tab-btn" data-tab="sessions">会话钻取</button>
+        <button class="tab-btn" data-tab="disk">磁盘缓存</button>
+        <button class="tab-btn" data-tab="pricing">单价设置</button>
+      </nav>
+
+      <main id="main-content" class="main-content">
+        <div class="loading-box">正在初始化分析引擎...</div>
+      </main>
+    </div>
+    <div id="tooltip" class="chart-tooltip" hidden></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

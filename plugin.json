@@ -1,0 +1,17 @@
+{
+  "name": "agy-usage-panel",
+  "displayName": "Antigravity 用量与缓存",
+  "version": "0.1.0",
+  "description": "本地只读分析 Antigravity Token 消耗、等效 API 费用、Prompt Cache 命中率与未命中根因、单会话逐轮曲线及本机磁盘缓存占用。",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/heyliao/agy-usage-panel",
+  "repository": "https://github.com/heyliao/agy-usage-panel",
+  "author": {
+    "name": "heyliao"
+  },
+  "suggestedPrompts": [
+    "打开 Antigravity 用量与缓存看板",
+    "看看我最近 7 天的缓存命中率和最耗 Token 的会话",
+    "查看本机 Antigravity 磁盘缓存占用情况"
+  ]
+}

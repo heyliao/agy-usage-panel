@@ -1,0 +1,1191 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { parsePb, pbBytes, pbString, pbTimestamp, pbVarint } from "./proto.js";
+import { matchModelPrice, type ModelPrice, type PricingMap } from "./pricing.js";
+
+export type TimeRange = "today" | "7d" | "30d" | "all";
+
+export type MissReason =
+  | "normal_hit"
+  | "model_switch_miss"
+  | "idle_ttl_miss"
+  | "short_gap_full_miss"
+  | "short_gap_partial_drop"
+  | "cold_start"
+  | "model_switch_hit"
+  | "compaction";
+
+export interface RawCallRecord {
+  cid: string;
+  gidx: number;
+  model: string;
+  uncached: number;
+  cached: number;
+  totalIn: number;
+  output: number;
+  thinking: number;
+  ts: number; // unix seconds
+  gapSec: number | null;
+  ttftSec: number | null;
+  reason: MissReason;
+  switched: boolean;
+  prevModel: string;
+  dedupKey: string;
+  isSubagent: boolean;
+}
+
+export interface CompactEvent {
+  stepIdx: number;
+  ts: number;
+  inputUncached: number;
+  output: number;
+  durSec: number;
+}
+
+interface ParsedDbEntry {
+  cid: string;
+  dbMtimeMs: number;
+  walMtimeMs: number;
+  calls: RawCallRecord[];
+  compacts: CompactEvent[];
+  firstTs: number;
+  lastTs: number;
+}
+
+interface ConvSummaryMeta {
+  title: string;
+  workspace: string;
+  isSubagent: boolean;
+}
+
+const ANTIGRAVITY_HOME = path.join(os.homedir(), ".gemini", "antigravity");
+const CONVERSATIONS_DIR = path.join(ANTIGRAVITY_HOME, "conversations");
+const SUMMARIES_DB_PATH = path.join(ANTIGRAVITY_HOME, "conversation_summaries.db");
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function toLocalDateStr(tsSec: number): string {
+  if (tsSec <= 0) return "unknown";
+  const d = new Date(tsSec * 1000);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function getLocalMidnightSec(nowSec: number): number {
+  const d = new Date(nowSec * 1000);
+  return Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000);
+}
+
+function getLocalTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
+  } catch {
+    return "Local";
+  }
+}
+
+function getRangeCutoffSec(range: TimeRange, nowSec: number): number {
+  if (range === "all") return 0;
+  const todayMidnight = getLocalMidnightSec(nowSec);
+  if (range === "today") return todayMidnight;
+  if (range === "7d") return todayMidnight - 6 * 86400;
+  return todayMidnight - 29 * 86400;
+}
+
+function safeStatMtime(filePath: string): number {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+export class AntigravityAnalyzer {
+  private readonly dbCache = new Map<string, ParsedDbEntry>();
+
+  private loadSummariesMeta(): Map<string, ConvSummaryMeta> {
+    const map = new Map<string, ConvSummaryMeta>();
+    if (!fs.existsSync(SUMMARIES_DB_PATH)) return map;
+
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+      const rows = db
+        .prepare(
+          "SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries"
+        )
+        .all() as Array<{
+        conversation_id: string;
+        title: string | null;
+        workspace_uris: string | null;
+        parent_conversation_id: string | null;
+        nesting_depth: number | null;
+      }>;
+
+      for (const r of rows) {
+        map.set(r.conversation_id, {
+          title: r.title ?? "",
+          workspace: r.workspace_uris ?? "",
+          isSubagent: Boolean((r.parent_conversation_id ?? "") !== "" || (r.nesting_depth ?? 0) > 0),
+        });
+      }
+
+      const parents = db
+        .prepare("SELECT conversation_id FROM conversation_parents")
+        .all() as Array<{ conversation_id: string }>;
+      for (const p of parents) {
+        const existing = map.get(p.conversation_id);
+        if (existing) {
+          existing.isSubagent = true;
+        } else {
+          map.set(p.conversation_id, { title: "", workspace: "", isSubagent: true });
+        }
+      }
+    } catch {
+      // ignore if summaries DB is temporarily locked
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+    return map;
+  }
+
+  private parseConversationDb(
+    cid: string,
+    dbPath: string,
+    isSubagent: boolean
+  ): ParsedDbEntry | null {
+    const dbMtimeMs = safeStatMtime(dbPath);
+    if (dbMtimeMs <= 0) return null;
+    const walMtimeMs = safeStatMtime(`${dbPath}-wal`);
+
+    const cached = this.dbCache.get(cid);
+    if (cached && cached.dbMtimeMs === dbMtimeMs && cached.walMtimeMs === walMtimeMs) {
+      for (const c of cached.calls) c.isSubagent = isSubagent;
+      return cached;
+    }
+
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+
+      const stepTs = new Map<number, number>();
+      const stepByBot = new Map<
+        string,
+        { ts: number; firstTokenTs: number; doneTs: number }
+      >();
+      const compacts: CompactEvent[] = [];
+
+      const stepRows = db
+        .prepare(
+          "SELECT idx, step_type, status, metadata FROM steps WHERE step_type IN (15, 23) ORDER BY idx"
+        )
+        .all() as Array<{
+        idx: number;
+        step_type: number;
+        status: number;
+        metadata: Uint8Array | null;
+      }>;
+
+      for (const row of stepRows) {
+        if (!row.metadata) continue;
+        const sm = parsePb(row.metadata);
+        const ts = pbTimestamp(sm, 1);
+        if (ts > 0) stepTs.set(row.idx, ts);
+
+        if (row.step_type === 15) {
+          const m9Bytes = pbBytes(sm, 9);
+          if (m9Bytes) {
+            const m9 = parsePb(m9Bytes);
+            const botId = pbString(m9, 7);
+            if (botId) {
+              stepByBot.set(botId, {
+                ts,
+                firstTokenTs: pbTimestamp(sm, 6),
+                doneTs: pbTimestamp(sm, 7) || pbTimestamp(sm, 8),
+              });
+            }
+          }
+        } else if (row.step_type === 23 && row.status === 3) {
+          const m9Bytes = pbBytes(sm, 9);
+          const doneTs = pbTimestamp(sm, 7) || pbTimestamp(sm, 8) || ts;
+          let inputUncached = 0;
+          let output = 0;
+          if (m9Bytes) {
+            const m9 = parsePb(m9Bytes);
+            inputUncached = pbVarint(m9, 2, 0);
+            output = pbVarint(m9, 3, 0);
+          }
+          compacts.push({
+            stepIdx: row.idx,
+            ts: doneTs || ts,
+            inputUncached,
+            output,
+            durSec: ts > 0 && doneTs > ts ? Math.round(doneTs - ts) : 0,
+          });
+        }
+      }
+
+      const fallbackStepStmt = db.prepare(
+        "SELECT metadata FROM steps WHERE idx = ? LIMIT 1"
+      );
+
+      const genRows = db
+        .prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+        .all() as Array<{ idx: number; data: Uint8Array | null }>;
+
+      const calls: RawCallRecord[] = [];
+      let prev: {
+        model: string;
+        totalIn: number;
+        ts: number;
+      } | null = null;
+      let firstTs = 0;
+      let lastTs = 0;
+
+      for (const row of genRows) {
+        if (!row.data) continue;
+        const top = parsePb(row.data);
+        const m1Bytes = pbBytes(top, 1);
+        if (!m1Bytes) continue;
+        const m1 = parsePb(m1Bytes);
+
+        const model = pbString(m1, 21) || pbString(m1, 19) || "unknown";
+        let lastStepIndex: number | null = null;
+        const kvEntries = m1.get(20);
+        if (kvEntries) {
+          for (const [wt, entryVal] of kvEntries) {
+            if (wt !== 2 || !(entryVal instanceof Uint8Array)) continue;
+            const kv = parsePb(entryVal);
+            if (pbString(kv, 1) === "last_step_index") {
+              const parsed = Number.parseInt(pbString(kv, 2), 10);
+              if (Number.isFinite(parsed)) lastStepIndex = parsed;
+              break;
+            }
+          }
+        }
+
+        const m4Bytes = pbBytes(m1, 4);
+        if (!m4Bytes) continue;
+        const m4 = parsePb(m4Bytes);
+        const uncached = pbVarint(m4, 2, 0);
+        const output = pbVarint(m4, 3, 0);
+        const cached = pbVarint(m4, 5, 0);
+        const totalIn = uncached + cached;
+        if (totalIn === 0 && output === 0) continue;
+
+        const botId = pbString(m4, 7);
+        const thinking = pbVarint(m4, 9, 0);
+        const respId = pbString(m4, 11);
+
+        let ts = 0;
+        let ttftSec: number | null = null;
+        const stepTiming = botId ? stepByBot.get(botId) : undefined;
+        if (stepTiming) {
+          ts = stepTiming.ts;
+          if (ts > 0 && stepTiming.firstTokenTs > ts) {
+            const diff = stepTiming.firstTokenTs - ts;
+            if (diff < 180) ttftSec = Math.round(diff * 100) / 100;
+          }
+        } else if (lastStepIndex !== null) {
+          const cachedTs = stepTs.get(lastStepIndex);
+          if (cachedTs !== undefined) {
+            ts = cachedTs;
+          } else {
+            const stepRow = fallbackStepStmt.get(lastStepIndex) as
+              | { metadata: Uint8Array | null }
+              | undefined;
+            if (stepRow?.metadata) {
+              ts = pbTimestamp(parsePb(stepRow.metadata), 1);
+            }
+            stepTs.set(lastStepIndex, ts);
+          }
+        }
+        if (ts > 0 && (firstTs === 0 || ts < firstTs)) firstTs = ts;
+        if (ts > lastTs) lastTs = ts;
+
+        const gapSec =
+          prev && ts > 0 && prev.ts > 0 && ts >= prev.ts ? ts - prev.ts : null;
+
+        let reason: MissReason;
+        const switched = Boolean(prev && model !== prev.model);
+        if (!prev) {
+          reason = "cold_start";
+        } else if (model !== prev.model) {
+          reason =
+            cached === 0 || cached < prev.totalIn * 0.5
+              ? "model_switch_miss"
+              : "model_switch_hit";
+        } else if (cached === 0 && prev.totalIn > 5000) {
+          if (totalIn < prev.totalIn * 0.7) {
+            reason = "compaction";
+          } else if (gapSec !== null && gapSec >= 60) {
+            reason = "idle_ttl_miss";
+          } else {
+            reason = "short_gap_full_miss";
+          }
+        } else if (prev.totalIn > 10000 && totalIn < prev.totalIn * 0.75) {
+          reason = "compaction";
+        } else if (prev.totalIn > 10000 && cached < prev.totalIn * 0.85) {
+          reason = gapSec !== null && gapSec >= 180 ? "idle_ttl_miss" : "short_gap_partial_drop";
+        } else {
+          reason = "normal_hit";
+        }
+
+        const dedupKey = respId || botId || `${cid}:${row.idx}`;
+        calls.push({
+          cid,
+          gidx: row.idx,
+          model,
+          uncached,
+          cached,
+          totalIn,
+          output,
+          thinking,
+          ts,
+          gapSec,
+          ttftSec,
+          reason,
+          switched,
+          prevModel: prev ? prev.model : "",
+          dedupKey,
+          isSubagent,
+        });
+
+        prev = { model, totalIn, ts };
+      }
+
+      const entry: ParsedDbEntry = {
+        cid,
+        dbMtimeMs,
+        walMtimeMs,
+        calls,
+        compacts,
+        firstTs: firstTs > 0 ? firstTs : Math.floor(dbMtimeMs / 1000),
+        lastTs,
+      };
+      this.dbCache.set(cid, entry);
+      return entry;
+    } catch {
+      return null;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private parseConversationDbIfNeeded(
+    cid: string,
+    dbPath: string,
+    isSubagent: boolean,
+    minMtimeMs: number
+  ): ParsedDbEntry | null {
+    const dbMtimeMs = safeStatMtime(dbPath);
+    if (dbMtimeMs <= 0) return null;
+    const walMtimeMs = safeStatMtime(`${dbPath}-wal`);
+    if (minMtimeMs > 0 && Math.max(dbMtimeMs, walMtimeMs) < minMtimeMs) {
+      return null;
+    }
+    return this.parseConversationDb(cid, dbPath, isSubagent);
+  }
+
+  private scanAll(minMtimeMs = 0): {
+    summaries: Map<string, ConvSummaryMeta>;
+    entries: ParsedDbEntry[];
+  } {
+    const summaries = this.loadSummariesMeta();
+    const entries: ParsedDbEntry[] = [];
+    if (!fs.existsSync(CONVERSATIONS_DIR)) return { summaries, entries };
+
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(CONVERSATIONS_DIR).filter((f) => f.endsWith(".db"));
+    } catch {
+      return { summaries, entries };
+    }
+
+    const activeIds = new Set<string>();
+    for (const file of files) {
+      const cid = file.slice(0, -3);
+      activeIds.add(cid);
+      const dbPath = path.join(CONVERSATIONS_DIR, file);
+      const isSub = summaries.get(cid)?.isSubagent ?? false;
+      const entry = this.parseConversationDbIfNeeded(cid, dbPath, isSub, minMtimeMs);
+      if (entry) entries.push(entry);
+    }
+
+    // Prune deleted DBs from cache
+    for (const cachedCid of this.dbCache.keys()) {
+      if (!activeIds.has(cachedCid)) this.dbCache.delete(cachedCid);
+    }
+
+    return { summaries, entries };
+  }
+
+  public getDashboardData(
+    options: { range?: TimeRange; includeSubagents?: boolean },
+    prices: PricingMap
+  ) {
+    const range: TimeRange = options.range ?? "7d";
+    const includeSubagents = options.includeSubagents ?? true;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cutoffSec = getRangeCutoffSec(range, nowSec);
+    const minMtimeMs = cutoffSec > 0 ? Math.max(0, (cutoffSec - 60) * 1000) : 0;
+
+    const { summaries, entries } = this.scanAll(minMtimeMs);
+
+    const priceCache = new Map<string, ModelPrice>();
+    const calcCost = (
+      modelName: string,
+      uncached: number,
+      cached: number,
+      output: number
+    ) => {
+      let p = priceCache.get(modelName);
+      if (!p) {
+        p = matchModelPrice(modelName, prices);
+        priceCache.set(modelName, p);
+      }
+      const M = 1_000_000;
+      const estimatedCost =
+        (uncached * p.input + cached * p.cacheRead + output * p.output) / M;
+      const withoutCacheCost =
+        ((uncached + cached) * p.input + output * p.output) / M;
+      const cacheSavings = Math.max(0, withoutCacheCost - estimatedCost);
+      return { estimatedCost, withoutCacheCost, cacheSavings };
+    };
+
+    // Sort entries oldest-first so the original conversation owns the dedupKey
+    const sortedEntries = [...entries].sort(
+      (a, b) => a.firstTs - b.firstTs || a.cid.localeCompare(b.cid)
+    );
+    const seenKeys = new Set<string>();
+    let deduplicatedRows = 0;
+
+    const filteredCalls: Array<
+      RawCallRecord & {
+        estimatedCost: number;
+        withoutCacheCost: number;
+        cacheSavings: number;
+      }
+    > = [];
+    const filteredCompacts: Array<CompactEvent & { cid: string }> = [];
+    const compactCountByCid = new Map<string, number>();
+    const perConvAgg = new Map<
+      string,
+      {
+        cid: string;
+        title: string;
+        isSubagent: boolean;
+        calls: number;
+        totalInput: number;
+        cacheRead: number;
+        uncachedInput: number;
+        output: number;
+        cost: number;
+        savings: number;
+        switches: number;
+        ttlDrops: number;
+        compacts: number;
+        lastTs: number;
+      }
+    >();
+
+    for (const entry of sortedEntries) {
+      if (!includeSubagents && (summaries.get(entry.cid)?.isSubagent ?? false)) {
+        continue;
+      }
+
+      const meta = summaries.get(entry.cid);
+      const isSub = meta?.isSubagent ?? false;
+      const title = meta?.title || entry.cid.slice(0, 8);
+
+      let convCompacts = 0;
+      for (const cp of entry.compacts) {
+        if (cutoffSec === 0 || cp.ts >= cutoffSec) {
+          filteredCompacts.push({ ...cp, cid: entry.cid });
+          convCompacts += 1;
+        }
+      }
+      if (convCompacts > 0) {
+        compactCountByCid.set(entry.cid, convCompacts);
+      }
+
+      for (const c of entry.calls) {
+        if (seenKeys.has(c.dedupKey)) {
+          deduplicatedRows += 1;
+          continue;
+        }
+        seenKeys.add(c.dedupKey);
+
+        if (cutoffSec > 0 && c.ts > 0 && c.ts < cutoffSec) continue;
+        if (cutoffSec > 0 && c.ts <= 0) continue;
+
+        const costInfo = calcCost(c.model, c.uncached, c.cached, c.output);
+        filteredCalls.push({
+          ...c,
+          estimatedCost: costInfo.estimatedCost,
+          withoutCacheCost: costInfo.withoutCacheCost,
+          cacheSavings: costInfo.cacheSavings,
+        });
+
+        let agg = perConvAgg.get(c.cid);
+        if (!agg) {
+          agg = {
+            cid: c.cid,
+            title,
+            isSubagent: isSub,
+            calls: 0,
+            totalInput: 0,
+            cacheRead: 0,
+            uncachedInput: 0,
+            output: 0,
+            cost: 0,
+            savings: 0,
+            switches: 0,
+            ttlDrops: 0,
+            compacts: compactCountByCid.get(c.cid) ?? 0,
+            lastTs: 0,
+          };
+          perConvAgg.set(c.cid, agg);
+        }
+        agg.calls += 1;
+        agg.totalInput += c.totalIn;
+        agg.cacheRead += c.cached;
+        agg.uncachedInput += c.uncached;
+        agg.output += c.output;
+        agg.cost += costInfo.estimatedCost;
+        agg.savings += costInfo.cacheSavings;
+        if (c.reason === "model_switch_miss") agg.switches += 1;
+        if (c.reason === "idle_ttl_miss") agg.ttlDrops += 1;
+        if (c.ts > agg.lastTs) agg.lastTs = c.ts;
+      }
+    }
+
+    let totalInput = 0;
+    let cacheRead = 0;
+    let uncachedInput = 0;
+    let totalOutput = 0;
+    let totalThinking = 0;
+    let hitCalls = 0;
+    let zeroHitCalls = 0;
+    let estimatedCost = 0;
+    let withoutCacheCost = 0;
+    let cacheSavings = 0;
+    const contextSizes: number[] = [];
+
+    const dayMap = new Map<
+      string,
+      {
+        date: string;
+        calls: number;
+        cacheRead: number;
+        uncachedInput: number;
+        totalInput: number;
+        output: number;
+        cost: number;
+        savings: number;
+      }
+    >();
+
+    const modelMap = new Map<
+      string,
+      {
+        model: string;
+        calls: number;
+        totalInput: number;
+        cacheRead: number;
+        uncachedInput: number;
+        output: number;
+        zeroHitCalls: number;
+        cost: number;
+        savings: number;
+      }
+    >();
+
+    const reasonMap = new Map<
+      MissReason,
+      { reason: MissReason; calls: number; uncached: number; totalIn: number }
+    >();
+
+    const mainSub = {
+      main: { convs: new Set<string>(), calls: 0, totalInput: 0, cacheRead: 0, uncachedInput: 0, cost: 0 },
+      subagent: { convs: new Set<string>(), calls: 0, totalInput: 0, cacheRead: 0, uncachedInput: 0, cost: 0 },
+    };
+
+    const ttlBuckets = [
+      { label: "<10s", min: 0, max: 10, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+      { label: "10-30s", min: 10, max: 30, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+      { label: "30s-1m", min: 30, max: 60, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+      { label: "1-3m", min: 60, max: 180, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+      { label: "3-5m", min: 180, max: 300, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+      { label: "5-10m", min: 300, max: 600, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+      { label: "10-30m", min: 600, max: 1800, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+      { label: "30m-1h", min: 1800, max: 3600, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+      { label: ">1h", min: 3600, max: Number.POSITIVE_INFINITY, calls: 0, totalInput: 0, cacheRead: 0, zeroHits: 0 },
+    ];
+
+    for (const c of filteredCalls) {
+      totalInput += c.totalIn;
+      cacheRead += c.cached;
+      uncachedInput += c.uncached;
+      totalOutput += c.output;
+      totalThinking += c.thinking;
+      if (c.cached > 0) hitCalls += 1;
+      else zeroHitCalls += 1;
+      estimatedCost += c.estimatedCost;
+      withoutCacheCost += c.withoutCacheCost;
+      cacheSavings += c.cacheSavings;
+      contextSizes.push(c.totalIn);
+
+      // Day bucket
+      const dateStr = toLocalDateStr(c.ts);
+      if (dateStr !== "unknown") {
+        let d = dayMap.get(dateStr);
+        if (!d) {
+          d = {
+            date: dateStr,
+            calls: 0,
+            cacheRead: 0,
+            uncachedInput: 0,
+            totalInput: 0,
+            output: 0,
+            cost: 0,
+            savings: 0,
+          };
+          dayMap.set(dateStr, d);
+        }
+        d.calls += 1;
+        d.cacheRead += c.cached;
+        d.uncachedInput += c.uncached;
+        d.totalInput += c.totalIn;
+        d.output += c.output;
+        d.cost += c.estimatedCost;
+        d.savings += c.cacheSavings;
+      }
+
+      // Model bucket
+      let m = modelMap.get(c.model);
+      if (!m) {
+        m = {
+          model: c.model,
+          calls: 0,
+          totalInput: 0,
+          cacheRead: 0,
+          uncachedInput: 0,
+          output: 0,
+          zeroHitCalls: 0,
+          cost: 0,
+          savings: 0,
+        };
+        modelMap.set(c.model, m);
+      }
+      m.calls += 1;
+      m.totalInput += c.totalIn;
+      m.cacheRead += c.cached;
+      m.uncachedInput += c.uncached;
+      m.output += c.output;
+      if (c.cached === 0) m.zeroHitCalls += 1;
+      m.cost += c.estimatedCost;
+      m.savings += c.cacheSavings;
+
+      // Miss reason bucket
+      let r = reasonMap.get(c.reason);
+      if (!r) {
+        r = { reason: c.reason, calls: 0, uncached: 0, totalIn: 0 };
+        reasonMap.set(c.reason, r);
+      }
+      r.calls += 1;
+      r.uncached += c.uncached;
+      r.totalIn += c.totalIn;
+
+      // Main vs Subagent
+      const side = c.isSubagent ? mainSub.subagent : mainSub.main;
+      side.convs.add(c.cid);
+      side.calls += 1;
+      side.totalInput += c.totalIn;
+      side.cacheRead += c.cached;
+      side.uncachedInput += c.uncached;
+      side.cost += c.estimatedCost;
+
+      // TTL bucket (same model, non-first call)
+      if (c.gidx > 0 && !c.switched && c.prevModel === c.model && c.gapSec !== null) {
+        for (const b of ttlBuckets) {
+          if (c.gapSec >= b.min && c.gapSec < b.max) {
+            b.calls += 1;
+            b.totalInput += c.totalIn;
+            b.cacheRead += c.cached;
+            if (c.cached === 0) b.zeroHits += 1;
+            break;
+          }
+        }
+      }
+    }
+
+    contextSizes.sort((a, b) => a - b);
+    const medianContext =
+      contextSizes.length > 0 ? contextSizes[Math.floor(contextSizes.length / 2)] : 0;
+
+    const compactUncachedTokens = filteredCompacts.reduce((acc, x) => acc + x.inputUncached, 0);
+
+    const dailySeries = [...dayMap.values()]
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .map((d) => ({
+        ...d,
+        hitRate: d.totalInput > 0 ? d.cacheRead / d.totalInput : 0,
+      }));
+
+    const models = [...modelMap.values()]
+      .sort((a, b) => b.totalInput - a.totalInput)
+      .map((m) => ({
+        ...m,
+        hitRate: m.totalInput > 0 ? m.cacheRead / m.totalInput : 0,
+        zeroHitRate: m.calls > 0 ? m.zeroHitCalls / m.calls : 0,
+        avgContext: m.calls > 0 ? Math.round(m.totalInput / m.calls) : 0,
+      }));
+
+    const missReasons = [...reasonMap.values()]
+      .sort((a, b) => b.uncached - a.uncached)
+      .map((r) => ({
+        ...r,
+        shareOfUncached: uncachedInput > 0 ? r.uncached / uncachedInput : 0,
+        avgUncached: r.calls > 0 ? Math.round(r.uncached / r.calls) : 0,
+      }));
+
+    const ttlCurve = ttlBuckets.map((b) => ({
+      label: b.label,
+      calls: b.calls,
+      hitRate: b.totalInput > 0 ? b.cacheRead / b.totalInput : null,
+      zeroHitRate: b.calls > 0 ? b.zeroHits / b.calls : null,
+    }));
+
+    const topSessions = [...perConvAgg.values()]
+      .sort((a, b) => b.uncachedInput - a.uncachedInput)
+      .slice(0, 80)
+      .map((s) => ({
+        ...s,
+        hitRate: s.totalInput > 0 ? s.cacheRead / s.totalInput : 0,
+      }));
+
+    return {
+      meta: {
+        range,
+        includeSubagents,
+        generatedAt: new Date(nowSec * 1000).toISOString(),
+        timezone: getLocalTimeZone(),
+      },
+      kpi: {
+        conversationCount: perConvAgg.size,
+        totalCalls: filteredCalls.length,
+        hitCalls,
+        zeroHitCalls,
+        totalInput,
+        cacheRead,
+        uncachedInput,
+        hitRate: totalInput > 0 ? cacheRead / totalInput : 0,
+        totalOutput,
+        totalThinking,
+        avgContext: filteredCalls.length > 0 ? Math.round(totalInput / filteredCalls.length) : 0,
+        medianContext,
+        estimatedCost,
+        withoutCacheCost,
+        cacheSavings,
+        compactCount: filteredCompacts.length,
+        compactUncachedTokens,
+        deduplicatedRows,
+      },
+      dailySeries,
+      models,
+      missReasons,
+      ttlCurve,
+      mainVsSubagent: {
+        main: {
+          conversations: mainSub.main.convs.size,
+          calls: mainSub.main.calls,
+          totalInput: mainSub.main.totalInput,
+          uncachedInput: mainSub.main.uncachedInput,
+          hitRate:
+            mainSub.main.totalInput > 0
+              ? mainSub.main.cacheRead / mainSub.main.totalInput
+              : 0,
+          cost: mainSub.main.cost,
+        },
+        subagent: {
+          conversations: mainSub.subagent.convs.size,
+          calls: mainSub.subagent.calls,
+          totalInput: mainSub.subagent.totalInput,
+          uncachedInput: mainSub.subagent.uncachedInput,
+          hitRate:
+            mainSub.subagent.totalInput > 0
+              ? mainSub.subagent.cacheRead / mainSub.subagent.totalInput
+              : 0,
+          cost: mainSub.subagent.cost,
+        },
+      },
+      topSessions,
+    };
+  }
+
+  public getConversationDetail(conversationId: string, prices: PricingMap) {
+    const cleanId = conversationId.trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(cleanId)) {
+      return {
+        found: false,
+        conversationId: cleanId,
+        title: cleanId,
+        turns: [],
+        compacts: [],
+      };
+    }
+    const dbPath = path.join(CONVERSATIONS_DIR, `${cleanId}.db`);
+    const summaries = this.loadSummariesMeta();
+    const meta = summaries.get(cleanId);
+    const entry = this.parseConversationDb(cleanId, dbPath, meta?.isSubagent ?? false);
+
+    if (!entry) {
+      return {
+        found: false,
+        conversationId: cleanId,
+        title: meta?.title || cleanId,
+        turns: [],
+        compacts: [],
+      };
+    }
+
+    const priceCache = new Map<string, ModelPrice>();
+    let totalInput = 0;
+    let cacheRead = 0;
+    let uncachedInput = 0;
+    let totalOutput = 0;
+    let estimatedCost = 0;
+    let cacheSavings = 0;
+
+    const turns = entry.calls.map((c) => {
+      let p = priceCache.get(c.model);
+      if (!p) {
+        p = matchModelPrice(c.model, prices);
+        priceCache.set(c.model, p);
+      }
+      const M = 1_000_000;
+      const turnCost = (c.uncached * p.input + c.cached * p.cacheRead + c.output * p.output) / M;
+      const noCacheCost = ((c.uncached + c.cached) * p.input + c.output * p.output) / M;
+      const turnSavings = Math.max(0, noCacheCost - turnCost);
+
+      totalInput += c.totalIn;
+      cacheRead += c.cached;
+      uncachedInput += c.uncached;
+      totalOutput += c.output;
+      estimatedCost += turnCost;
+      cacheSavings += turnSavings;
+
+      return {
+        gidx: c.gidx,
+        ts: Math.round(c.ts),
+        model: c.model,
+        cached: c.cached,
+        uncached: c.uncached,
+        totalIn: c.totalIn,
+        output: c.output,
+        hitRate: c.totalIn > 0 ? c.cached / c.totalIn : 0,
+        gapSec: c.gapSec !== null ? Math.round(c.gapSec) : null,
+        ttftSec: c.ttftSec,
+        reason: c.reason,
+        switched: c.switched,
+        cost: turnCost,
+      };
+    });
+
+    return {
+      found: true,
+      conversationId: cleanId,
+      title: meta?.title || cleanId.slice(0, 8),
+      workspace: meta?.workspace || "",
+      isSubagent: meta?.isSubagent ?? false,
+      summary: {
+        calls: turns.length,
+        totalInput,
+        cacheRead,
+        uncachedInput,
+        hitRate: totalInput > 0 ? cacheRead / totalInput : 0,
+        totalOutput,
+        estimatedCost,
+        cacheSavings,
+        compacts: entry.compacts.length,
+      },
+      turns,
+      compacts: entry.compacts,
+    };
+  }
+
+  public getDiskCacheStats() {
+    const targets = buildDiskTargets(process.platform);
+    const sizes = computePathSizes(
+      targets.map((t) => t.path),
+      process.platform
+    );
+    const items = targets.map((t, i) => {
+      const sizeBytes = sizes[i] ?? -1;
+      return {
+        ...t,
+        exists: sizeBytes >= 0,
+        sizeBytes: Math.max(0, sizeBytes),
+      };
+    });
+
+    const pureCacheBytes = items
+      .filter((i) => i.category === "pure_cache")
+      .reduce((acc, i) => acc + i.sizeBytes, 0);
+    const persistentBytes = items
+      .filter((i) => i.category === "persistent_data")
+      .reduce((acc, i) => acc + i.sizeBytes, 0);
+
+    return {
+      generatedAt: new Date().toISOString(),
+      platform: process.platform,
+      pureCacheBytes,
+      persistentBytes,
+      totalBytes: pureCacheBytes + persistentBytes,
+      items: items.sort((a, b) => b.sizeBytes - a.sizeBytes),
+    };
+  }
+}
+
+export interface DiskTarget {
+  name: string;
+  path: string;
+  category: "pure_cache" | "persistent_data";
+  description: string;
+}
+
+export function buildDiskTargets(platform: NodeJS.Platform = process.platform): DiskTarget[] {
+  const home = os.homedir();
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const agyHome = pathMod.join(home, ".gemini", "antigravity");
+
+  let appDataDir: string;
+  const extraPureCaches: DiskTarget[] = [];
+  let logsDir: string;
+
+  if (platform === "win32") {
+    const appData = process.env.APPDATA || pathMod.join(home, "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || pathMod.join(home, "AppData", "Local");
+    appDataDir = pathMod.join(appData, "Antigravity");
+    logsDir = pathMod.join(appDataDir, "logs");
+    extraPureCaches.push(
+      {
+        name: "应用本地缓存 (LocalAppData)",
+        path: pathMod.join(localAppData, "Antigravity", "Cache"),
+        category: "pure_cache",
+        description: "Windows 本机应用临时缓存，可安全清理",
+      },
+      {
+        name: "应用更新包缓存 (Updater)",
+        path: pathMod.join(localAppData, "antigravity-updater"),
+        category: "pure_cache",
+        description: "客户端安装/升级缓存包，可安全清理",
+      }
+    );
+  } else if (platform === "darwin") {
+    appDataDir = pathMod.join(home, "Library", "Application Support", "Antigravity");
+    const libCaches = pathMod.join(home, "Library", "Caches");
+    logsDir = pathMod.join(home, "Library", "Logs", "Antigravity");
+    extraPureCaches.push(
+      {
+        name: "应用缓存 (com.google.antigravity)",
+        path: pathMod.join(libCaches, "com.google.antigravity"),
+        category: "pure_cache",
+        description: "客户端升级包与系统级缓存，可安全清理",
+      },
+      {
+        name: "Antigravity 辅助缓存",
+        path: pathMod.join(libCaches, "antigravity"),
+        category: "pure_cache",
+        description: "临时缓存数据，可安全清理",
+      }
+    );
+  } else {
+    const xdgConfig = process.env.XDG_CONFIG_HOME || pathMod.join(home, ".config");
+    const xdgCache = process.env.XDG_CACHE_HOME || pathMod.join(home, ".cache");
+    appDataDir = pathMod.join(xdgConfig, "Antigravity");
+    logsDir = pathMod.join(appDataDir, "logs");
+    extraPureCaches.push({
+      name: "应用缓存 (XDG Cache)",
+      path: pathMod.join(xdgCache, "antigravity"),
+      category: "pure_cache",
+      description: "客户端临时缓存数据，可安全清理",
+    });
+  }
+
+  return [
+    {
+      name: "Chromium HTTP Cache",
+      path: pathMod.join(appDataDir, "Cache"),
+      category: "pure_cache",
+      description: "客户端静态资源/网页缓存，可安全清理（重启自动重建）",
+    },
+    ...extraPureCaches,
+    {
+      name: "V8 Code Cache",
+      path: pathMod.join(appDataDir, "Code Cache"),
+      category: "pure_cache",
+      description: "JS 编译字节码缓存，加速界面启动",
+    },
+    {
+      name: "GPU / Dawn Cache",
+      path: pathMod.join(appDataDir, "GPUCache"),
+      category: "pure_cache",
+      description: "GPU 着色器缓存",
+    },
+    {
+      name: "GraphiteDawnCache",
+      path: pathMod.join(appDataDir, "GraphiteDawnCache"),
+      category: "pure_cache",
+      description: "图形渲染管线缓存",
+    },
+    {
+      name: "插件市场索引缓存",
+      path: pathMod.join(agyHome, "cache"),
+      category: "pure_cache",
+      description: "Marketplace 元数据缓存",
+    },
+    {
+      name: "会话数据库 (conversations)",
+      path: pathMod.join(agyHome, "conversations"),
+      category: "persistent_data",
+      description: "所有会话历史与 Token 明细库（删除会丢失聊天记录）",
+    },
+    {
+      name: "产物与上下文日志 (brain)",
+      path: pathMod.join(agyHome, "brain"),
+      category: "persistent_data",
+      description: "计划/产物文件、截图与大输出工具日志",
+    },
+    {
+      name: "Swarm 工作树 (worktrees)",
+      path: pathMod.join(agyHome, "worktrees"),
+      category: "persistent_data",
+      description: "并行分支工作树残留，已完结任务可按需回收",
+    },
+    {
+      name: "Webview 分区存储 (Partitions)",
+      path: pathMod.join(appDataDir, "Partitions"),
+      category: "persistent_data",
+      description: "内置浏览器/Webview 登录态与存储",
+    },
+    {
+      name: "插件持久化数据 (plugin_data)",
+      path: pathMod.join(agyHome, "plugin_data"),
+      category: "persistent_data",
+      description: "已安装插件的配置与状态数据",
+    },
+    {
+      name: "运行日志 (Logs)",
+      path: logsDir,
+      category: "persistent_data",
+      description: "Language Server 与主进程运行日志",
+    },
+  ];
+}
+
+export function computePathSizeJs(targetPath: string, budgetMs = 1500): number {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(targetPath);
+  } catch {
+    return -1;
+  }
+  if (st.isSymbolicLink()) return 0;
+  if (st.isFile()) return st.size;
+  if (!st.isDirectory()) return 0;
+
+  const deadline = Date.now() + budgetMs;
+  let total = 0;
+  const stack = [targetPath];
+  while (stack.length > 0) {
+    if (Date.now() > deadline) break;
+    const cur = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (Date.now() > deadline) break;
+      const full = path.join(cur, ent.name);
+      if (ent.isSymbolicLink()) continue;
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile()) {
+        try {
+          total += fs.statSync(full).size;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return total;
+}
+
+export function computePathSizes(
+  paths: string[],
+  platform: NodeJS.Platform = process.platform
+): number[] {
+  const existingIdx: number[] = [];
+  const existingPaths: string[] = [];
+  const results = new Array<number>(paths.length).fill(-1);
+
+  for (let i = 0; i < paths.length; i += 1) {
+    if (fs.existsSync(paths[i])) {
+      existingIdx.push(i);
+      existingPaths.push(paths[i]);
+    }
+  }
+  if (existingPaths.length === 0) return results;
+
+  if (platform !== "win32") {
+    try {
+      const out = execFileSync("du", ["-sk", "--", ...existingPaths], {
+        encoding: "utf-8",
+        timeout: 5000,
+      });
+      const byPath = new Map<string, number>();
+      for (const line of out.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const tabIdx = trimmed.indexOf("\t");
+        if (tabIdx <= 0) continue;
+        const kb = Number.parseInt(trimmed.slice(0, tabIdx), 10);
+        const p = trimmed.slice(tabIdx + 1);
+        if (Number.isFinite(kb)) {
+          byPath.set(p, kb * 1024);
+        }
+      }
+      for (const idx of existingIdx) {
+        const p = paths[idx];
+        if (byPath.has(p)) {
+          results[idx] = byPath.get(p)!;
+        }
+      }
+      return results;
+    } catch {
+      // Fall through to bounded JS traversal
+    }
+  }
+
+  for (const idx of existingIdx) {
+    results[idx] = computePathSizeJs(paths[idx], 1500);
+  }
+  return results;
+}
