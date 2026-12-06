@@ -6,209 +6,146 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import {
   escapeHtml,
-  formatBytes,
   formatTokens,
   formatUsd,
   hideTooltip,
   renderDailyTokensBarChart,
-  renderHorizontalBars,
-  renderSingleLineChart,
-  renderTurnDrilldownChart,
-  type DailyPoint,
 } from "./charts.js";
 
 type RangeKey = "today" | "7d" | "30d" | "all";
-type TabKey = "overview" | "cache" | "sessions" | "disk" | "pricing";
 
 interface DashboardData {
   meta: {
     range: RangeKey;
     includeSubagents: boolean;
     generatedAt: string;
+    localLogCapturedAtMs?: number;
     timezone: string;
   };
   kpi: {
     conversationCount: number;
     totalCalls: number;
-    hitCalls: number;
-    zeroHitCalls: number;
     totalInput: number;
     cacheRead: number;
     uncachedInput: number;
     hitRate: number;
     totalOutput: number;
-    totalThinking: number;
-    avgContext: number;
-    medianContext: number;
     estimatedCost: number;
-    withoutCacheCost: number;
     cacheSavings: number;
-    compactCount: number;
-    compactUncachedTokens: number;
-    deduplicatedRows: number;
   };
-  dailySeries: DailyPoint[];
+  dailySeries: Array<{
+    date: string;
+    calls: number;
+    cacheRead: number;
+    uncachedInput: number;
+    totalInput: number;
+    hitRate: number;
+    output: number;
+    cost: number;
+    savings: number;
+  }>;
   models: Array<{
     model: string;
     calls: number;
     totalInput: number;
-    cacheRead: number;
-    uncachedInput: number;
-    hitRate: number;
-    output: number;
-    zeroHitRate: number;
-    avgContext: number;
-    cost: number;
-    savings: number;
-  }>;
-  missReasons: Array<{
-    reason: string;
-    calls: number;
-    uncached: number;
-    totalIn: number;
-    shareOfUncached: number;
-    avgUncached: number;
-  }>;
-  ttlCurve: Array<{
-    label: string;
-    calls: number;
-    hitRate: number | null;
-    zeroHitRate: number | null;
-  }>;
-  mainVsSubagent: {
-    main: {
-      conversations: number;
-      calls: number;
-      totalInput: number;
-      uncachedInput: number;
-      hitRate: number;
-      cost: number;
-    };
-    subagent: {
-      conversations: number;
-      calls: number;
-      totalInput: number;
-      uncachedInput: number;
-      hitRate: number;
-      cost: number;
-    };
-  };
-  topSessions: Array<{
-    cid: string;
-    title: string;
-    isSubagent: boolean;
-    calls: number;
-    totalInput: number;
-    cacheRead: number;
-    uncachedInput: number;
-    output: number;
     hitRate: number;
     cost: number;
-    savings: number;
-    switches: number;
-    ttlDrops: number;
-    compacts: number;
-    lastTs: number;
   }>;
   pricing: {
-    prices: Record<string, { input: number; cacheRead: number; output: number }>;
-    defaults: Record<string, { input: number; cacheRead: number; output: number }>;
     isCustom: boolean;
-    configPath: string;
   };
 }
 
-interface DiskStatsData {
-  generatedAt: string;
-  pureCacheBytes: number;
-  persistentBytes: number;
-  totalBytes: number;
-  items: Array<{
-    name: string;
-    path: string;
-    category: "pure_cache" | "persistent_data";
-    description: string;
-    exists: boolean;
-    sizeBytes: number;
-  }>;
+interface QuotaLiveBucket {
+  bucketId: string;
+  remainingFraction: number;
+  resetTimeMs: number;
+  isIdle5hSentinel: boolean;
 }
 
-interface SessionDetailData {
-  found: boolean;
-  conversationId: string;
-  title: string;
-  workspace?: string;
-  isSubagent?: boolean;
-  summary?: {
-    calls: number;
-    totalInput: number;
-    cacheRead: number;
-    uncachedInput: number;
-    hitRate: number;
-    totalOutput: number;
-    estimatedCost: number;
-    cacheSavings: number;
-    compacts: number;
+interface RollingCapacityWindow {
+  bucketId: string;
+  groupKey: "gemini" | "3p";
+  windowKey: "15m" | "1h" | "6h" | "24h";
+  windowMinutes: number;
+  netDropPct: number;
+  meetsMinDropThreshold: boolean;
+  estimatedFullPoolUsd: number | null;
+  usdPer1Pct: number | null;
+  conclusionStatus: "conclusive" | "insufficient_net_drop" | "incomplete_logs" | "no_data";
+  reason: string;
+}
+
+interface TimeOffsetAnalysis {
+  bestCorrelationLagSec: number;
+  bestCorrelationR: number | null;
+  medianObservedOffsetSec: number | null;
+  delayedEpisodeCount: number;
+  sampleCount: number;
+  summary: string;
+}
+
+interface PostStopObservation {
+  isCurrentlyIdle: boolean;
+  lastLocalCallMs: number | null;
+  idleDurationSec: number;
+  snapshotsAfterLastCall: number;
+  delayedDeductionDetected: boolean;
+  totalDelayedDropPct: number;
+  maxDelayAfterStopSec: number | null;
+  summary: string;
+}
+
+interface QuotaPayload {
+  collectorStatus: {
+    lastSuccessMs: number;
   };
-  turns: Array<{
-    gidx: number;
-    ts: number;
-    model: string;
-    cached: number;
-    uncached: number;
-    totalIn: number;
-    output: number;
-    hitRate: number;
-    gapSec: number | null;
-    ttftSec: number | null;
-    reason: string;
-    switched: boolean;
-    cost: number;
-  }>;
-  compacts: Array<{
-    stepIdx: number;
-    ts: number;
-    inputUncached: number;
-    output: number;
-    durSec: number;
-  }>;
+  report: {
+    meta?: {
+      nowMs?: number;
+      timestamps?: {
+        officialQuotaCapturedAtMs: number | null;
+        localLogCapturedAtMs: number;
+        localLogLatestCallMs: number | null;
+        snapshotLocalLogCapturedAtMs: number | null;
+        captureTimeGapMs: number | null;
+      };
+    };
+    liveStatus: QuotaLiveBucket[];
+    rollingCapacities?: RollingCapacityWindow[];
+    timeOffsetAnalysis?: TimeOffsetAnalysis;
+    postStopObservation?: PostStopObservation;
+  };
 }
 
-const REASON_LABELS: Record<string, { label: string; color: string }> = {
-  normal_hit: { label: "正常增量输入", color: "var(--series-1)" },
-  model_switch_miss: { label: "跨模型切换未命中", color: "var(--series-2)" },
-  idle_ttl_miss: { label: "闲置 TTL 过期", color: "var(--series-4)" },
-  short_gap_full_miss: { label: "短间隔路由全重算", color: "var(--series-8)" },
-  short_gap_partial_drop: { label: "短间隔前缀回退", color: "var(--series-5)" },
-  cold_start: { label: "新会话冷启动", color: "var(--series-3)" },
-  model_switch_hit: { label: "切回模型仍命中", color: "var(--series-7)" },
-  compaction: { label: "上下文压缩/重置", color: "var(--series-6)" },
-};
+const WEEKLY_WINDOW_MS = 7 * 24 * 3_600_000;
+const FIVE_HOUR_WINDOW_MS = 5 * 3_600_000;
+const MODEL_COLORS = [
+  "var(--m-0)",
+  "var(--m-1)",
+  "var(--m-2)",
+  "var(--m-3)",
+  "var(--m-4)",
+  "var(--m-5)",
+];
 
 const state = {
   range: "7d" as RangeKey,
   includeSubagents: true,
-  tab: "overview" as TabKey,
-  dailyViewMode: "chart" as "chart" | "table",
-  hitViewMode: "chart" as "chart" | "table",
-  sessionQuery: "",
-  sessionSort: "uncached" as "uncached" | "total" | "cost" | "recent",
+  telemetryBucket: "gemini-weekly",
   dashboard: null as DashboardData | null,
-  diskStats: null as DiskStatsData | null,
-  diskLoading: false,
-  selectedSession: null as SessionDetailData | null,
-  sessionLoading: false,
-  pricingDraft: null as Record<string, { input: number; cacheRead: number; output: number }> | null,
-  pricingNotice: "",
-  pricingError: "",
+  quota: null as QuotaPayload | null,
   loading: false,
+  quotaLoading: false,
+  quotaCollecting: false,
   error: "",
+  quotaError: "",
+  quotaNotice: "",
 };
 
 let dashboardReqSeq = 0;
-let sessionReqSeq = 0;
 
-const app = new App({ name: "Antigravity 用量与缓存", version: "0.1.0" }, {});
+const app = new App({ name: "Antigravity 用量与额度", version: "0.1.0" }, {});
 
 function syncHostTheme(): void {
   const ctx = app.getHostContext();
@@ -224,616 +161,531 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-function formatTsLocal(tsSec: number): string {
-  if (!tsSec) return "-";
-  const d = new Date(tsSec * 1000);
-  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+function formatShanghaiShort(ms: number): string {
+  if (!ms || ms <= 86_400_000) return "-";
+  const d = new Date(ms + 8 * 3_600_000);
+  return `${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+
+function formatCountdown(resetTimeMs: number, nowMs: number): string {
+  if (!resetTimeMs || resetTimeMs <= 86_400_000) return "待重置";
+  const diff = resetTimeMs - nowMs;
+  if (diff <= 60_000) return "即将重置";
+  const totalMins = Math.floor(diff / 60_000);
+  const days = Math.floor(totalMins / (24 * 60));
+  const hours = Math.floor((totalMins % (24 * 60)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return `${days}天 ${hours}小时后重置`;
+  if (hours > 0) return `${hours}小时 ${mins}分后重置`;
+  return `${mins}分钟后重置`;
+}
+
+function computePacePct(resetTimeMs: number, nowMs: number, windowMs: number): number | null {
+  if (!resetTimeMs || resetTimeMs <= nowMs) return null;
+  const frac = (resetTimeMs - nowMs) / windowMs;
+  if (!Number.isFinite(frac) || frac <= 0 || frac >= 1) return null;
+  return Math.max(2, Math.min(98, frac * 100));
+}
+
+function healthClass(pct: number): string {
+  if (pct < 15) return "danger";
+  if (pct < 35) return "warn";
+  return "";
+}
+
+function renderProviderPanel(params: {
+  providerClass: "provider-gemini" | "provider-3p";
+  providerName: string;
+  weekly: QuotaLiveBucket | undefined;
+  fiveHour: QuotaLiveBucket | undefined;
+  nowMs: number;
+}): string {
+  const { providerClass, providerName, weekly, fiveHour, nowMs } = params;
+
+  const wPct = weekly ? weekly.remainingFraction * 100 : null;
+  const wCls = wPct !== null ? healthClass(wPct) : "";
+  const wPace = weekly ? computePacePct(weekly.resetTimeMs, nowMs, WEEKLY_WINDOW_MS) : null;
+  const wPaceTitle =
+    wPace !== null && wPct !== null
+      ? `线性节奏参考：此时均匀消耗应余 ${wPace.toFixed(0)}%，实际剩余 ${wPct.toFixed(1)}%`
+      : "";
+  const wCountdown = weekly ? formatCountdown(weekly.resetTimeMs, nowMs) : "暂无数据";
+  const wClock = weekly ? `${formatShanghaiShort(weekly.resetTimeMs)} 重置` : "-";
+
+  const fPct = fiveHour ? fiveHour.remainingFraction * 100 : null;
+  const fCls = fPct !== null ? healthClass(fPct) : "";
+  const fIdle = Boolean(fiveHour?.isIdle5hSentinel);
+  const fPace =
+    fiveHour && !fIdle ? computePacePct(fiveHour.resetTimeMs, nowMs, FIVE_HOUR_WINDOW_MS) : null;
+  const fPaceTitle =
+    fPace !== null && fPct !== null
+      ? `5小时线性参考：均匀消耗应余 ${fPace.toFixed(0)}%，实际剩余 ${fPct.toFixed(1)}%`
+      : "";
+  const fResetText = !fiveHour
+    ? "-"
+    : fIdle
+    ? "满额待用"
+    : formatCountdown(fiveHour.resetTimeMs, nowMs);
+
+  return `
+    <div class="quota-panel ${providerClass}">
+      <div class="quota-hero-head">
+        <div class="provider-id">
+          <span class="provider-dot" aria-hidden="true"></span>
+          <span class="provider-name">${escapeHtml(providerName)}</span>
+          <span class="window-tag">周额度</span>
+        </div>
+        <div class="hero-pct ${wCls}">${wPct !== null ? `${wPct.toFixed(1)}%` : "-"}</div>
+      </div>
+
+      <div class="track-wrap">
+        <div class="quota-track">
+          <div class="quota-fill ${wCls}" style="width:${wPct !== null ? Math.max(0, Math.min(100, wPct)).toFixed(2) : "0"}%"></div>
+        </div>
+        ${wPace !== null ? `<div class="pace-tick" style="left:${wPace.toFixed(1)}%" title="${escapeHtml(wPaceTitle)}"></div>` : ""}
+      </div>
+
+      <div class="quota-hero-meta">
+        <span>${escapeHtml(wCountdown)}</span>
+        <span class="quota-hero-clock">${escapeHtml(wClock)}</span>
+      </div>
+
+      <div class="quota-sub-row">
+        <span class="sub-label">5h 窗口</span>
+        <div class="sub-track-wrap">
+          <div class="quota-track slim">
+            <div class="quota-fill ${fCls}" style="width:${fPct !== null ? Math.max(0, Math.min(100, fPct)).toFixed(2) : "0"}%"></div>
+          </div>
+          ${fPace !== null ? `<div class="pace-tick" style="left:${fPace.toFixed(1)}%" title="${escapeHtml(fPaceTitle)}"></div>` : ""}
+        </div>
+        <span class="sub-pct ${fCls}">${fPct !== null ? `${fPct.toFixed(1)}%` : "-"}</span>
+        <span class="sub-reset">${escapeHtml(fResetText)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function formatShanghaiFullTime(ms: number): string {
+  if (!ms || ms <= 86_400_000) return "-";
+  const d = new Date(ms + 8 * 3_600_000);
+  return `${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+
+function renderQuotaDeck(nowMs: number): string {
+  const payload = state.quota;
+  const live = payload?.report.liveStatus ?? [];
+  const officialTs =
+    payload?.report.meta?.timestamps?.officialQuotaCapturedAtMs ??
+    payload?.collectorStatus?.lastSuccessMs ??
+    0;
+
+  const timeTag = officialTs
+    ? `<span class="section-time">官方额度 ${escapeHtml(formatShanghaiFullTime(officialTs))} (Asia/Shanghai) · 每分钟采集</span>`
+    : `<span class="section-time">每分钟持久化采集</span>`;
+
+  const headerHtml = `
+    <div class="section-head">
+      <h2 class="section-title">官方剩余额度</h2>
+      ${timeTag}
+    </div>
+  `;
+
+  const noticeHtml = [
+    state.quotaNotice
+      ? `<div class="notice-note" style="border-left-color:var(--good)">${escapeHtml(state.quotaNotice)}</div>`
+      : "",
+    state.quotaError
+      ? `<div class="notice-note" style="border-left-color:var(--danger)">${escapeHtml(state.quotaError)}</div>`
+      : "",
+  ].join("");
+
+  if (!payload || live.length === 0) {
+    return `
+      ${headerHtml}
+      ${noticeHtml}
+      <div class="quota-empty-bar">
+        <span>${state.quotaLoading || state.quotaCollecting ? "正在读取或采集官方额度..." : "尚无官方额度快照，点击右上角「刷新」同步最新额度"}</span>
+      </div>
+    `;
+  }
+
+  const gWeekly = live.find((b) => b.bucketId === "gemini-weekly");
+  const g5h = live.find((b) => b.bucketId === "gemini-5h");
+  const pWeekly = live.find((b) => b.bucketId === "3p-weekly");
+  const p5h = live.find((b) => b.bucketId === "3p-5h");
+
+  return `
+    ${headerHtml}
+    ${noticeHtml}
+    <div class="quota-deck">
+      ${renderProviderPanel({
+        providerClass: "provider-gemini",
+        providerName: "Gemini",
+        weekly: gWeekly,
+        fiveHour: g5h,
+        nowMs,
+      })}
+      ${renderProviderPanel({
+        providerClass: "provider-3p",
+        providerName: "Claude / GPT",
+        weekly: pWeekly,
+        fiveHour: p5h,
+        nowMs,
+      })}
+    </div>
+  `;
+}
+
+function renderStatRail(d: DashboardData): string {
+  const { kpi } = d;
+  const hitPct = Math.max(0, Math.min(100, kpi.hitRate * 100));
+  const totalAllTokens = kpi.totalInput + kpi.totalOutput;
+
+  return `
+    <div class="stat-rail">
+      <div class="stat-cell">
+        <div>
+          <div class="stat-label"><span>等效花费</span><span class="stat-unit">USD</span></div>
+          <div class="stat-val">${formatUsd(kpi.estimatedCost)}</div>
+        </div>
+        <div class="stat-sub">缓存已省 <span class="accent-good">${formatUsd(kpi.cacheSavings)}</span></div>
+      </div>
+
+      <div class="stat-cell">
+        <div>
+          <div class="stat-label"><span>缓存命中率</span></div>
+          <div class="stat-val">${hitPct.toFixed(1)}%</div>
+        </div>
+        <div class="micro-bar-row">
+          <div class="micro-track"><div class="micro-fill" style="width:${hitPct.toFixed(1)}%"></div></div>
+          <span class="micro-text">命中 ${formatTokens(kpi.cacheRead)}</span>
+        </div>
+      </div>
+
+      <div class="stat-cell">
+        <div>
+          <div class="stat-label"><span>总 Token</span></div>
+          <div class="stat-val">${formatTokens(totalAllTokens)}</div>
+        </div>
+        <div class="stat-sub">输入 ${formatTokens(kpi.totalInput)} / 输出 ${formatTokens(kpi.totalOutput)}</div>
+      </div>
+
+      <div class="stat-cell">
+        <div>
+          <div class="stat-label"><span>调用次数</span></div>
+          <div class="stat-val">${kpi.totalCalls.toLocaleString()}</div>
+        </div>
+        <div class="stat-sub">${kpi.conversationCount} 个会话</div>
+      </div>
+    </div>
+  `;
+}
+
+function renderModelDistribution(d: DashboardData): string {
+  const priceTag = d.pricing.isCustom ? "自定义单价" : "默认单价";
+  if (d.models.length === 0) {
+    return `
+      <section class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">模型分布</h2>
+          <span class="panel-meta">${priceTag}</span>
+        </div>
+        <div class="empty-box">暂无模型数据</div>
+      </section>
+    `;
+  }
+
+  const totalCost = d.models.reduce((sum, m) => sum + Math.max(0, m.cost), 0);
+  const totalInput = d.models.reduce((sum, m) => sum + Math.max(0, m.totalInput), 0);
+  const useCostShare = totalCost > 0;
+  const denom = useCostShare ? totalCost : Math.max(1, totalInput);
+
+  const ranked = [...d.models].sort((a, b) =>
+    useCostShare ? b.cost - a.cost : b.totalInput - a.totalInput
+  );
+
+  const shareSegs = ranked
+    .map((m, idx) => {
+      const share = ((useCostShare ? m.cost : m.totalInput) / denom) * 100;
+      if (share <= 0) return "";
+      const color = MODEL_COLORS[idx % MODEL_COLORS.length];
+      return `<div class="model-share-seg" style="width:${share.toFixed(2)}%;background:${color}" title="${escapeHtml(m.model)} ${share.toFixed(1)}%"></div>`;
+    })
+    .join("");
+
+  const rowsHtml = ranked
+    .map((m, idx) => {
+      const share = ((useCostShare ? m.cost : m.totalInput) / denom) * 100;
+      const color = MODEL_COLORS[idx % MODEL_COLORS.length];
+      return `
+        <div class="model-row">
+          <div class="model-row-top">
+            <span class="model-name-wrap">
+              <span class="model-dot" style="background:${color}"></span>
+              <span class="model-name">${escapeHtml(m.model)}</span>
+            </span>
+            <span class="model-cost-wrap">
+              <span class="model-cost">${formatUsd(m.cost)}</span>
+              <span class="model-share">${share.toFixed(0)}%</span>
+            </span>
+          </div>
+          <div class="model-row-bottom">
+            <div class="model-bar-track">
+              <div class="model-bar-fill" style="width:${Math.max(2, share).toFixed(1)}%;background:${color}"></div>
+            </div>
+            <span class="model-stats">${m.calls.toLocaleString()} 次 · ${formatTokens(m.totalInput)} · 命中 ${(m.hitRate * 100).toFixed(0)}%</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">模型分布</h2>
+        <span class="panel-meta">${priceTag}</span>
+      </div>
+      <div class="model-share-bar">${shareSegs}</div>
+      <div class="model-list">${rowsHtml}</div>
+    </section>
+  `;
+}
+
+function renderAnalyticsSplit(d: DashboardData): string {
+  const days = d.dailySeries.length;
+  const sumIn = d.dailySeries.reduce((s, p) => s + p.totalInput, 0);
+  const maxIn = days > 0 ? Math.max(...d.dailySeries.map((p) => p.totalInput)) : 0;
+  const dailyMeta =
+    days > 0 ? `日均 ${formatTokens(sumIn / days)} / 峰值 ${formatTokens(maxIn)}` : "暂无日汇总";
+
+  return `
+    <div class="analytics-split">
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">每日消耗</h2>
+            <div class="panel-meta">${dailyMeta}</div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><i class="swatch" style="background:var(--bar-cached)"></i>缓存命中</span>
+            <span class="legend-item"><i class="swatch" style="background:var(--bar-uncached)"></i>未命中输入</span>
+          </div>
+        </div>
+        <div id="chart-daily-tokens" class="svg-wrap"></div>
+      </section>
+
+      ${renderModelDistribution(d)}
+    </div>
+  `;
+}
+
+function renderTelemetryBand(): string {
+  const payload = state.quota;
+  if (!payload) return "";
+
+  const rolling = payload.report.rollingCapacities ?? [];
+  const offset = payload.report.timeOffsetAnalysis;
+  const postStop = payload.report.postStopObservation;
+
+  const availBuckets = [...new Set(rolling.map((r) => r.bucketId))];
+  if (availBuckets.length > 0 && !availBuckets.includes(state.telemetryBucket)) {
+    state.telemetryBucket = availBuckets[0];
+  }
+
+  const activeBucket = state.telemetryBucket;
+  const bucketLabel = activeBucket.startsWith("3p") ? "Claude / GPT" : "Gemini";
+  const byKey = new Map(
+    rolling.filter((r) => r.bucketId === activeBucket).map((r) => [r.windowKey, r])
+  );
+
+  const winOrder: Array<{ key: "15m" | "1h" | "6h" | "24h"; label: string }> = [
+    { key: "15m", label: "15 分钟" },
+    { key: "1h", label: "1 小时" },
+    { key: "6h", label: "6 小时" },
+    { key: "24h", label: "24 小时" },
+  ];
+
+  const cellsHtml = winOrder
+    .map(({ key, label }) => {
+      const w = byKey.get(key);
+      if (!w || w.conclusionStatus === "no_data") {
+        return `
+          <div class="rolling-cell">
+            <div class="rolling-top"><span>${label}</span><span class="rolling-badge">采样中</span></div>
+            <div class="rolling-val muted">暂无样本</div>
+            <div class="rolling-sub">至少需要 2 次快照</div>
+          </div>
+        `;
+      }
+      if (w.conclusionStatus === "incomplete_logs") {
+        return `
+          <div class="rolling-cell">
+            <div class="rolling-top"><span>${label}</span><span class="rolling-badge">日志不全</span></div>
+            <div class="rolling-val muted">暂不出具</div>
+            <div class="rolling-sub">净耗 ${w.netDropPct.toFixed(1)}% · 缺本地调用</div>
+          </div>
+        `;
+      }
+      if (w.conclusionStatus !== "conclusive" || w.estimatedFullPoolUsd === null) {
+        return `
+          <div class="rolling-cell">
+            <div class="rolling-top"><span>${label}</span><span class="rolling-badge">未达 5%</span></div>
+            <div class="rolling-val muted">待积累</div>
+            <div class="rolling-sub">净耗 ${w.netDropPct.toFixed(2)}% / 5% 门槛</div>
+          </div>
+        `;
+      }
+      return `
+        <div class="rolling-cell" title="${escapeHtml(w.reason)}">
+          <div class="rolling-top"><span>${label}</span><span class="rolling-badge ok">有效</span></div>
+          <div class="rolling-val">${formatUsd(w.estimatedFullPoolUsd)}</div>
+          <div class="rolling-sub">净耗 ${w.netDropPct.toFixed(1)}% · ${w.usdPer1Pct !== null ? `${formatUsd(w.usdPer1Pct)}/1%` : "-"}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const switcherHtml =
+    availBuckets.length > 1
+      ? `<div class="seg" role="group" aria-label="容量窗口分组">${availBuckets
+          .map((id) => {
+            const lbl = id.startsWith("3p") ? "Claude / GPT" : "Gemini";
+            return `<button class="seg-btn ${id === activeBucket ? "active" : ""}" data-tgroup="${escapeHtml(id)}">${lbl}</button>`;
+          })
+          .join("")}</div>`
+      : `<span class="panel-meta">${availBuckets.length === 1 ? `${bucketLabel} 滚动池容量（达 5% 净耗输出）` : "每分钟追踪"}</span>`;
+
+  const offsetText = offset?.summary ?? "扣减样本不足，暂无法测定时间偏移";
+  const postStopText = postStop?.summary ?? "停用后将每分钟续采以观测延迟补扣";
+  const postDotClass = postStop?.delayedDeductionDetected
+    ? "warn"
+    : postStop?.isCurrentlyIdle
+    ? "good"
+    : "";
+
+  return `
+    <section class="telemetry-band">
+      <div class="telemetry-head">
+        <div>
+          <h2 class="panel-title">滚动有效容量与延迟观测</h2>
+        </div>
+        ${switcherHtml}
+      </div>
+      <div class="rolling-grid">${cellsHtml}</div>
+      <div class="telemetry-foot">
+        <div class="telemetry-foot-cell">
+          <span class="foot-label"><span class="status-dot ${offset && offset.sampleCount > 0 ? "good" : ""}"></span>扣减时间偏移</span>
+          <span class="foot-val" title="${escapeHtml(offsetText)}">${escapeHtml(offsetText)}</span>
+        </div>
+        <div class="telemetry-foot-cell">
+          <span class="foot-label"><span class="status-dot ${postDotClass}"></span>停用延迟补扣</span>
+          <span class="foot-val" title="${escapeHtml(postStopText)}">${escapeHtml(postStopText)}</span>
+        </div>
+      </div>
+    </section>
+  `;
 }
 
 function setHeaderMeta(): void {
   const metaEl = document.getElementById("meta-line");
   if (!metaEl) return;
-  if (!state.dashboard) {
-    metaEl.textContent = state.loading ? "正在扫描本地会话库..." : "准备就绪";
+  if (state.quotaCollecting) {
+    metaEl.textContent = "正在采集官方额度快照（约 6 秒）...";
     return;
   }
-  const { kpi, meta } = state.dashboard;
-  const d = new Date(meta.generatedAt);
-  const dt = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-  metaEl.textContent = `${kpi.conversationCount} 个会话 · ${kpi.totalCalls.toLocaleString()} 次唯一调用 · 去重 ${kpi.deduplicatedRows.toLocaleString()} 条 · 更新 ${dt} (${meta.timezone})`;
+  if (state.loading || state.quotaLoading) {
+    metaEl.textContent = state.dashboard ? "正在同步数据..." : "正在读取本地数据...";
+    return;
+  }
+  if (!state.dashboard) {
+    metaEl.textContent = "准备就绪";
+    return;
+  }
+  const logMs =
+    state.quota?.report?.meta?.timestamps?.localLogCapturedAtMs ??
+    state.dashboard.meta.localLogCapturedAtMs ??
+    (Date.parse(state.dashboard.meta.generatedAt) || Date.now());
+  const d = new Date(logMs + 8 * 3_600_000);
+  const dt = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+  metaEl.textContent = `本地日志 ${dt} (Asia/Shanghai)`;
+}
+
+function syncLoadingUi(): void {
+  setHeaderMeta();
+  const isBusy = Boolean(state.loading || state.quotaLoading || state.quotaCollecting);
+  const bar = document.getElementById("global-loading-bar");
+  if (bar) bar.hidden = !isBusy;
+
+  const refreshBtn = document.getElementById("btn-refresh") as HTMLButtonElement | null;
+  if (refreshBtn) {
+    refreshBtn.disabled = isBusy;
+    refreshBtn.classList.toggle("is-spinning", isBusy);
+    const lbl = refreshBtn.querySelector(".refresh-label");
+    if (lbl) lbl.textContent = isBusy ? "同步中" : "刷新";
+  }
+
+  const root = document.getElementById("main-content");
+  if (root) {
+    root.classList.toggle("is-refreshing", isBusy && Boolean(state.dashboard));
+  }
 }
 
 function render(): void {
   hideTooltip();
-  setHeaderMeta();
+  syncLoadingUi();
   const root = document.getElementById("main-content");
   if (!root) return;
 
-  if (state.error) {
+  if (state.error && !state.dashboard) {
     root.innerHTML = `<div class="empty-box">加载失败：${escapeHtml(state.error)}</div>`;
     return;
   }
 
   if (!state.dashboard) {
-    root.innerHTML = `<div class="loading-box">正在分析 ~/.gemini/antigravity/conversations/*.db ...</div>`;
     return;
   }
 
-  if (state.tab === "overview") renderOverview(root, state.dashboard);
-  else if (state.tab === "cache") renderCacheDiagnostics(root, state.dashboard);
-  else if (state.tab === "sessions") renderSessions(root, state.dashboard);
-  else if (state.tab === "disk") renderDiskCache(root);
-  else if (state.tab === "pricing") renderPricing(root, state.dashboard);
-}
-
-function renderOverview(root: HTMLElement, d: DashboardData): void {
-  const { kpi } = d;
-  const hitPct = (kpi.hitRate * 100).toFixed(2);
-  const savePct =
-    kpi.withoutCacheCost > 0
-      ? ((kpi.cacheSavings / kpi.withoutCacheCost) * 100).toFixed(1)
-      : "0.0";
+  const d = state.dashboard;
+  const nowMs =
+    state.quota?.report?.meta?.nowMs ??
+    (Date.parse(d.meta.generatedAt) || Date.now());
 
   root.innerHTML = `
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label"><span>Prompt Cache 命中率</span><span class="pill ${kpi.hitRate >= 0.88 ? "good" : "warn"}">${kpi.hitCalls}/${kpi.totalCalls} 次命中</span></div>
-        <div class="kpi-val">${hitPct}%</div>
-        <div class="kpi-sub">缓存读取 ${formatTokens(kpi.cacheRead)} / 总输入 ${formatTokens(kpi.totalInput)}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span>未命中输入（冷重算+增量）</span></div>
-        <div class="kpi-val">${formatTokens(kpi.uncachedInput)}</div>
-        <div class="kpi-sub">总输出 ${formatTokens(kpi.totalOutput)} · 均上下文 ${formatTokens(kpi.avgContext)}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span>等效 API 费用估算</span><span class="pill">USD</span></div>
-        <div class="kpi-val">${formatUsd(kpi.estimatedCost)}</div>
-        <div class="kpi-sub">若无缓存约 ${formatUsd(kpi.withoutCacheCost)}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span>缓存已节省等效费用</span></div>
-        <div class="kpi-val">${formatUsd(kpi.cacheSavings)}</div>
-        <div class="kpi-sub">降本幅度 ${savePct}% · /compact ${kpi.compactCount} 次</div>
-      </div>
-    </div>
-
-    <div class="chart-grid-2">
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">每日输入 Token 构成</h2>
-            <p class="card-sub">单轴堆叠（按本地自然日 · ${escapeHtml(d.meta.timezone)}）</p>
-          </div>
-          <button class="btn-ghost" id="toggle-daily-view">${state.dailyViewMode === "chart" ? "表格" : "图表"}</button>
-        </div>
-        <div class="legend">
-          <span class="legend-item"><i class="swatch" style="background:var(--series-1)"></i>缓存命中</span>
-          <span class="legend-item"><i class="swatch" style="background:var(--series-2)"></i>未命中输入</span>
-        </div>
-        <div id="chart-daily-tokens" class="svg-wrap"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">每日缓存命中率趋势</h2>
-            <p class="card-sub">Token 加权命中率（0% – 100%）</p>
-          </div>
-          <button class="btn-ghost" id="toggle-hit-view">${state.hitViewMode === "chart" ? "表格" : "图表"}</button>
-        </div>
-        <div id="chart-daily-hit" class="svg-wrap"></div>
-      </section>
-    </div>
-
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">按模型用量与缓存表现</h2>
-          <p class="card-sub">费用按当前单价表估算（${d.pricing.isCustom ? "自定义单价" : "内置默认单价"}）</p>
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>模型</th>
-              <th class="num">调用</th>
-              <th class="num">总输入</th>
-              <th class="num">命中率</th>
-              <th class="num">未命中</th>
-              <th class="num">输出</th>
-              <th class="num">均上下文</th>
-              <th class="num">估算费用</th>
-              <th class="num">缓存节省</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${
-              d.models.length === 0
-                ? `<tr><td colspan="9" style="text-align:center;color:var(--ink-3)">暂无模型数据</td></tr>`
-                : d.models
-                    .map(
-                      (m) => `<tr>
-                        <td><strong>${escapeHtml(m.model)}</strong></td>
-                        <td class="num">${m.calls.toLocaleString()}</td>
-                        <td class="num">${formatTokens(m.totalInput)}</td>
-                        <td class="num"><span class="pill ${m.hitRate >= 0.88 ? "good" : "warn"}">${(m.hitRate * 100).toFixed(1)}%</span></td>
-                        <td class="num">${formatTokens(m.uncachedInput)}</td>
-                        <td class="num">${formatTokens(m.output)}</td>
-                        <td class="num">${formatTokens(m.avgContext)}</td>
-                        <td class="num">${formatUsd(m.cost)}</td>
-                        <td class="num">${formatUsd(m.savings)}</td>
-                      </tr>`
-                    )
-                    .join("")
-            }
-          </tbody>
-        </table>
-      </div>
-    </section>
+    ${renderQuotaDeck(nowMs)}
+    ${renderStatRail(d)}
+    ${renderAnalyticsSplit(d)}
+    ${renderTelemetryBand()}
   `;
 
-  const dailyBox = document.getElementById("chart-daily-tokens");
-  if (dailyBox) {
-    if (state.dailyViewMode === "chart") {
-      renderDailyTokensBarChart(dailyBox, d.dailySeries);
-    } else {
-      dailyBox.innerHTML = renderDailyTable(d.dailySeries);
-    }
-  }
-
-  const hitBox = document.getElementById("chart-daily-hit");
-  if (hitBox) {
-    if (state.hitViewMode === "chart") {
-      renderSingleLineChart(
-        hitBox,
-        d.dailySeries.map((x) => ({
-          label: x.date.slice(5),
-          value: x.hitRate,
-          sub: `${x.calls} 次 · 命中 ${formatTokens(x.cacheRead)} / ${formatTokens(x.totalInput)}`,
-        })),
-        { colorVar: "var(--series-3)", yMax: 1 }
-      );
-    } else {
-      hitBox.innerHTML = renderDailyTable(d.dailySeries);
-    }
-  }
-
-  document.getElementById("toggle-daily-view")?.addEventListener("click", () => {
-    state.dailyViewMode = state.dailyViewMode === "chart" ? "table" : "chart";
-    render();
-  });
-  document.getElementById("toggle-hit-view")?.addEventListener("click", () => {
-    state.hitViewMode = state.hitViewMode === "chart" ? "table" : "chart";
-    render();
-  });
-}
-
-function renderDailyTable(series: DailyPoint[]): string {
-  if (series.length === 0) return `<div class="empty-box">暂无按天数据</div>`;
-  return `<div class="table-wrap"><table class="data-table">
-    <thead><tr><th>日期</th><th class="num">调用</th><th class="num">命中</th><th class="num">未命中</th><th class="num">命中率</th><th class="num">估算费用</th></tr></thead>
-    <tbody>${series
-      .map(
-        (x) => `<tr>
-          <td>${escapeHtml(x.date)}</td>
-          <td class="num">${x.calls}</td>
-          <td class="num">${formatTokens(x.cacheRead)}</td>
-          <td class="num">${formatTokens(x.uncachedInput)}</td>
-          <td class="num">${(x.hitRate * 100).toFixed(1)}%</td>
-          <td class="num">${formatUsd(x.cost)}</td>
-        </tr>`
-      )
-      .join("")}</tbody></table></div>`;
-}
-
-function renderCacheDiagnostics(root: HTMLElement, d: DashboardData): void {
-  const { mainVsSubagent, kpi, missReasons, ttlCurve } = d;
-  root.innerHTML = `
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label"><span>主会话命中率</span><span class="pill">${mainVsSubagent.main.conversations} 个</span></div>
-        <div class="kpi-val">${(mainVsSubagent.main.hitRate * 100).toFixed(2)}%</div>
-        <div class="kpi-sub">${mainVsSubagent.main.calls.toLocaleString()} 次 · 未命中 ${formatTokens(mainVsSubagent.main.uncachedInput)}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span>子 Agent / Swarm 命中率</span><span class="pill">${mainVsSubagent.subagent.conversations} 个</span></div>
-        <div class="kpi-val">${(mainVsSubagent.subagent.hitRate * 100).toFixed(2)}%</div>
-        <div class="kpi-sub">${mainVsSubagent.subagent.calls.toLocaleString()} 次 · 未命中 ${formatTokens(mainVsSubagent.subagent.uncachedInput)}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span>/compact 压缩消耗</span></div>
-        <div class="kpi-val">${kpi.compactCount} 次</div>
-        <div class="kpi-sub">累计冷算 ${formatTokens(kpi.compactUncachedTokens)} 输入</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span>0 命中请求数</span></div>
-        <div class="kpi-val">${kpi.zeroHitCalls.toLocaleString()}</div>
-        <div class="kpi-sub">占总调用 ${kpi.totalCalls > 0 ? ((kpi.zeroHitCalls / kpi.totalCalls) * 100).toFixed(1) : "0.0"}%</div>
-      </div>
-    </div>
-
-    <div class="chart-grid-2">
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">未命中 Token 根因拆解</h2>
-            <p class="card-sub">共 ${formatTokens(kpi.uncachedInput)} 未命中输入按触发原因归因</p>
-          </div>
-        </div>
-        <div id="chart-miss-reasons" class="svg-wrap"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">同模型闲置间隔 vs 缓存命中率（TTL 曲线）</h2>
-            <p class="card-sub">停顿超过 3–5 分钟后云端 KV Cache 加速过期</p>
-          </div>
-        </div>
-        <div id="chart-ttl-curve" class="svg-wrap"></div>
-      </section>
-    </div>
-  `;
-
-  const reasonBox = document.getElementById("chart-miss-reasons");
-  if (reasonBox) {
-    renderHorizontalBars(
-      reasonBox,
-      missReasons.map((r) => {
-        const meta = REASON_LABELS[r.reason] ?? { label: r.reason, color: "var(--series-1)" };
-        return {
-          label: meta.label,
-          value: r.uncached,
-          share: r.shareOfUncached,
-          color: meta.color,
-          sub: `${r.calls.toLocaleString()} 次 · 均每次 ${formatTokens(r.avgUncached)}`,
-        };
-      })
-    );
-  }
-
-  const ttlBox = document.getElementById("chart-ttl-curve");
-  if (ttlBox) {
-    const validTtl = ttlCurve.filter((t) => t.calls > 0 && t.hitRate !== null);
-    renderSingleLineChart(
-      ttlBox,
-      validTtl.map((t) => ({
-        label: t.label,
-        value: t.hitRate ?? 0,
-        sub: `${t.calls.toLocaleString()} 次 · 0 命中率 ${((t.zeroHitRate ?? 0) * 100).toFixed(1)}%`,
-      })),
-      { colorVar: "var(--series-1)", yMax: 1 }
-    );
-  }
-}
-
-function getFilteredSessions(d: DashboardData): DashboardData["topSessions"] {
-  const q = state.sessionQuery.trim().toLowerCase();
-  return d.topSessions
-    .filter(
-      (s) =>
-        !q ||
-        s.title.toLowerCase().includes(q) ||
-        s.cid.toLowerCase().includes(q)
-    )
-    .sort((a, b) => {
-      if (state.sessionSort === "total") return b.totalInput - a.totalInput;
-      if (state.sessionSort === "cost") return b.cost - a.cost;
-      if (state.sessionSort === "recent") return b.lastTs - a.lastTs;
-      return b.uncachedInput - a.uncachedInput;
-    });
-}
-
-function renderSessionRowsHtml(list: DashboardData["topSessions"]): string {
-  if (list.length === 0) {
-    return `<tr><td colspan="8" style="text-align:center;color:var(--ink-3)">无匹配会话</td></tr>`;
-  }
-  return list
-    .map(
-      (s) => `<tr class="clickable" data-cid="${escapeHtml(s.cid)}">
-        <td>
-          <div><strong>${escapeHtml(s.title)}</strong> ${s.isSubagent ? `<span class="pill">子Agent</span>` : ""}</div>
-          <div class="mono" style="color:var(--ink-3)">${escapeHtml(s.cid.slice(0, 8))}</div>
-        </td>
-        <td class="num">${s.calls}</td>
-        <td class="num"><span class="pill ${s.hitRate >= 0.88 ? "good" : "warn"}">${(s.hitRate * 100).toFixed(1)}%</span></td>
-        <td class="num">${formatTokens(s.uncachedInput)}</td>
-        <td class="num">${formatTokens(s.totalInput)}</td>
-        <td class="num">${s.switches} / ${s.ttlDrops}</td>
-        <td class="num">${formatUsd(s.cost)}</td>
-        <td class="num">${formatTsLocal(s.lastTs)}</td>
-      </tr>`
-    )
-    .join("");
-}
-
-function updateSessionTableOnly(d: DashboardData): void {
-  const list = getFilteredSessions(d);
-  const countEl = document.getElementById("session-list-count");
-  if (countEl) {
-    countEl.textContent = `展示前 ${list.length} 个会话，可按标题或 ID 搜索`;
-  }
-  const tbody = document.getElementById("session-list-tbody");
-  if (tbody) {
-    tbody.innerHTML = renderSessionRowsHtml(list);
-  }
-}
-
-function renderSessions(root: HTMLElement, d: DashboardData): void {
-  const list = getFilteredSessions(d);
-  const detailHtml = renderSelectedSessionHtml();
-
-  root.innerHTML = `
-    ${detailHtml}
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">高耗会话排行（点击任意行查看逐轮曲线）</h2>
-          <p class="card-sub" id="session-list-count">展示前 ${list.length} 个会话，可按标题或 ID 搜索</p>
-        </div>
-      </div>
-      <div class="search-bar">
-        <input id="session-search" class="input-text" type="text" placeholder="搜索会话标题或 ID..." value="${escapeHtml(state.sessionQuery)}" />
-        <select id="session-sort" class="select-box">
-          <option value="uncached" ${state.sessionSort === "uncached" ? "selected" : ""}>按未命中 Token 降序</option>
-          <option value="total" ${state.sessionSort === "total" ? "selected" : ""}>按总输入 Token 降序</option>
-          <option value="cost" ${state.sessionSort === "cost" ? "selected" : ""}>按估算费用降序</option>
-          <option value="recent" ${state.sessionSort === "recent" ? "selected" : ""}>按最近活跃降序</option>
-        </select>
-      </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>会话</th>
-              <th class="num">轮次</th>
-              <th class="num">命中率</th>
-              <th class="num">未命中</th>
-              <th class="num">总输入</th>
-              <th class="num">切模型/TTL</th>
-              <th class="num">估算费用</th>
-              <th class="num">最后活跃</th>
-            </tr>
-          </thead>
-          <tbody id="session-list-tbody">
-            ${renderSessionRowsHtml(list)}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  `;
-
-  if (state.selectedSession && state.selectedSession.found) {
-    const drillEl = document.getElementById("chart-turn-drilldown");
-    if (drillEl) renderTurnDrilldownChart(drillEl, state.selectedSession.turns);
-  }
-
-  const searchInput = document.getElementById("session-search") as HTMLInputElement | null;
-  let isComposing = false;
-  searchInput?.addEventListener("compositionstart", () => {
-    isComposing = true;
-  });
-  searchInput?.addEventListener("compositionend", () => {
-    isComposing = false;
-    state.sessionQuery = searchInput.value;
-    updateSessionTableOnly(d);
-  });
-  searchInput?.addEventListener("input", () => {
-    if (isComposing) return;
-    state.sessionQuery = searchInput.value;
-    updateSessionTableOnly(d);
-  });
-
-  const sortSel = document.getElementById("session-sort") as HTMLSelectElement | null;
-  sortSel?.addEventListener("change", () => {
-    state.sessionSort = sortSel.value as typeof state.sessionSort;
-    updateSessionTableOnly(d);
-  });
-
-  document.getElementById("close-session-detail")?.addEventListener("click", () => {
-    sessionReqSeq += 1;
-    state.sessionLoading = false;
-    state.selectedSession = null;
-    render();
-  });
-
-  const tbody = document.getElementById("session-list-tbody");
-  tbody?.addEventListener("click", (ev) => {
-    const tr = (ev.target as HTMLElement | null)?.closest<HTMLTableRowElement>("tr[data-cid]");
-    if (tr?.dataset.cid) {
-      void loadSessionDetail(tr.dataset.cid);
-    }
-  });
-}
-
-function renderSelectedSessionHtml(): string {
-  if (state.sessionLoading) {
-    return `<div class="detail-banner">正在加载单会话逐轮明细...</div>`;
-  }
-  const detail = state.selectedSession;
-  if (!detail) return "";
-  if (!detail.found || !detail.summary) {
-    return `<div class="detail-banner">未找到会话 ${escapeHtml(detail.conversationId)}</div>`;
-  }
-  const s = detail.summary;
-  return `
-    <div class="detail-banner">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">${escapeHtml(detail.title)} <span class="mono" style="color:var(--ink-3)">(${escapeHtml(detail.conversationId.slice(0, 8))})</span></h2>
-          <p class="card-sub">
-            共 ${s.calls} 轮 · 命中率 ${(s.hitRate * 100).toFixed(2)}% · 未命中 ${formatTokens(s.uncachedInput)} ·
-            估算 ${formatUsd(s.estimatedCost)}（缓存省 ${formatUsd(s.cacheSavings)}）· /compact ${s.compacts} 次
-          </p>
-        </div>
-        <button class="btn-ghost" id="close-session-detail">收起</button>
-      </div>
-      <div class="legend">
-        <span class="legend-item"><i class="swatch" style="background:var(--series-1)"></i>缓存命中</span>
-        <span class="legend-item"><i class="swatch" style="background:var(--series-2)"></i>总上下文（虚线）</span>
-        <span class="legend-item"><i class="swatch" style="background:var(--series-7)"></i>切模型点</span>
-        <span class="legend-item"><i class="swatch" style="background:var(--series-3)"></i>压缩点</span>
-      </div>
-      <div id="chart-turn-drilldown" class="svg-wrap"></div>
-    </div>
-  `;
-}
-
-function renderDiskCache(root: HTMLElement): void {
-  if (state.diskLoading) {
-    root.innerHTML = `<div class="loading-box">正在扫描本机 Antigravity 磁盘缓存与数据目录...</div>`;
-    return;
-  }
-  const disk = state.diskStats;
-  if (!disk) {
-    root.innerHTML = `<div class="loading-box">正在准备磁盘统计...</div>`;
-    return;
-  }
-
-  const pureItems = disk.items.filter((i) => i.category === "pure_cache");
-  const dataItems = disk.items.filter((i) => i.category === "persistent_data");
-
-  root.innerHTML = `
-    <div class="notice-note">本页为纯只读空间盘点，不执行任何删除操作；清理客户端纯缓存不会影响云端 Prompt Cache 命中率。</div>
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label"><span>可安全清理纯缓存</span></div>
-        <div class="kpi-val">${formatBytes(disk.pureCacheBytes)}</div>
-        <div class="kpi-sub">Chromium / 应用 / GPU / Code Cache</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span>持久化数据占用</span></div>
-        <div class="kpi-val">${formatBytes(disk.persistentBytes)}</div>
-        <div class="kpi-sub">会话库 / Brain / Worktrees / Logs</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span>本机合计占用</span></div>
-        <div class="kpi-val">${formatBytes(disk.totalBytes)}</div>
-        <div class="kpi-sub"><button class="btn-ghost" id="btn-rescan-disk" style="padding:2px 8px;margin-top:2px">重新盘点</button></div>
-      </div>
-    </div>
-
-    <section class="card">
-      <div class="card-head"><div><h2 class="card-title">1. 客户端纯缓存（可安全清理）</h2></div></div>
-      <div class="table-wrap">${renderDiskTable(pureItems)}</div>
-    </section>
-
-    <section class="card">
-      <div class="card-head"><div><h2 class="card-title">2. 本地持久化数据（删除前需谨慎确认）</h2></div></div>
-      <div class="table-wrap">${renderDiskTable(dataItems)}</div>
-    </section>
-  `;
-
-  document.getElementById("btn-rescan-disk")?.addEventListener("click", () => {
-    void loadDiskStats(true);
-  });
-}
-
-function renderDiskTable(items: DiskStatsData["items"]): string {
-  return `<table class="data-table">
-    <thead><tr><th>目录</th><th class="num">占用大小</th><th>路径</th><th>说明</th></tr></thead>
-    <tbody>${items
-      .map(
-        (i) => `<tr>
-          <td><strong>${escapeHtml(i.name)}</strong></td>
-          <td class="num"><strong>${i.exists ? formatBytes(i.sizeBytes) : "不存在"}</strong></td>
-          <td class="mono" style="color:var(--ink-3)">${escapeHtml(i.path)}</td>
-          <td style="color:var(--ink-2)">${escapeHtml(i.description)}</td>
-        </tr>`
-      )
-      .join("")}</tbody>
-  </table>`;
-}
-
-function renderPricing(root: HTMLElement, d: DashboardData): void {
-  const prices = state.pricingDraft ?? structuredClone(d.pricing.prices);
-  state.pricingDraft = prices;
-
-  const entries = Object.entries(prices);
-  root.innerHTML = `
-    <div class="notice-note">
-      Antigravity 本身走配额制，本地库仅记录精确 Token 数。此处单价用于估算「等效 API 费用（USD / 1M tokens）」与缓存节省金额，保存后持久化在本机插件目录。
-    </div>
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">模型等效 API 单价表（USD / 1M Tokens）</h2>
-          <p class="card-sub">配置文件：${escapeHtml(d.pricing.configPath)}</p>
-        </div>
-        <div style="display:flex;gap:8px">
-          <button class="btn-ghost" id="btn-reset-price">恢复默认</button>
-          <button class="btn-primary" id="btn-save-price">保存并重算</button>
-        </div>
-      </div>
-      ${state.pricingNotice ? `<div class="notice-note" style="border-left-color:var(--status-good)">${escapeHtml(state.pricingNotice)}</div>` : ""}
-      ${state.pricingError ? `<div class="notice-note" style="border-left-color:var(--status-danger)">${escapeHtml(state.pricingError)}</div>` : ""}
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>模型家族 / 匹配键</th>
-              <th class="num">未命中输入 ($/1M)</th>
-              <th class="num">缓存读取 ($/1M)</th>
-              <th class="num">输出 ($/1M)</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${entries
-              .map(
-                ([model, p]) => `<tr>
-                  <td><strong>${escapeHtml(model)}</strong></td>
-                  <td class="num"><input class="input-num price-input" data-model="${escapeHtml(model)}" data-field="input" type="number" step="0.001" min="0" max="10000" value="${p.input}" /></td>
-                  <td class="num"><input class="input-num price-input" data-model="${escapeHtml(model)}" data-field="cacheRead" type="number" step="0.001" min="0" max="10000" value="${p.cacheRead}" /></td>
-                  <td class="num"><input class="input-num price-input" data-model="${escapeHtml(model)}" data-field="output" type="number" step="0.001" min="0" max="10000" value="${p.output}" /></td>
-                </tr>`
-              )
-              .join("")}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  `;
-
-  root.querySelectorAll<HTMLInputElement>(".price-input").forEach((inp) => {
-    inp.addEventListener("input", () => {
-      const m = inp.dataset.model;
-      const f = inp.dataset.field as "input" | "cacheRead" | "output" | undefined;
-      if (!m || !f || !state.pricingDraft?.[m]) return;
-      if (inp.value.trim() === "") return;
-      const num = Number(inp.value);
-      if (Number.isFinite(num) && num >= 0 && num <= 10000) {
-        state.pricingDraft[m][f] = num;
-      }
+  root.querySelectorAll<HTMLButtonElement>("[data-tgroup]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.tgroup;
+      if (!next || next === state.telemetryBucket) return;
+      state.telemetryBucket = next;
+      render();
     });
   });
 
-  document.getElementById("btn-save-price")?.addEventListener("click", () => {
-    void savePricing(false);
-  });
-  document.getElementById("btn-reset-price")?.addEventListener("click", () => {
-    void savePricing(true);
-  });
+  const chartBox = document.getElementById("chart-daily-tokens");
+  if (chartBox) {
+    renderDailyTokensBarChart(chartBox, d.dailySeries);
+  }
 }
 
 async function fetchDashboard(): Promise<void> {
   const reqId = ++dashboardReqSeq;
   state.loading = true;
   state.error = "";
-  setHeaderMeta();
+  syncLoadingUi();
   try {
     const res = await app.callServerTool({
       name: "get_dashboard_data",
-      arguments: {
-        range: state.range,
-        includeSubagents: state.includeSubagents,
-      },
+      arguments: { range: state.range, includeSubagents: state.includeSubagents },
     });
     if (reqId !== dashboardReqSeq) return;
     if (res.structuredContent) {
       state.dashboard = res.structuredContent as unknown as DashboardData;
-      state.pricingDraft = null;
     }
   } catch (err) {
     if (reqId !== dashboardReqSeq) return;
@@ -846,123 +698,99 @@ async function fetchDashboard(): Promise<void> {
   }
 }
 
-async function loadSessionDetail(cid: string): Promise<void> {
-  const reqId = ++sessionReqSeq;
-  state.error = "";
-  state.sessionLoading = true;
-  render();
+async function fetchQuota(): Promise<void> {
+  state.quotaLoading = true;
+  state.quotaError = "";
+  syncLoadingUi();
   try {
     const res = await app.callServerTool({
-      name: "get_conversation_detail",
-      arguments: { conversationId: cid },
-    });
-    if (reqId !== sessionReqSeq) return;
-    if (res.structuredContent) {
-      state.selectedSession = res.structuredContent as unknown as SessionDetailData;
-    }
-  } catch (err) {
-    if (reqId !== sessionReqSeq) return;
-    state.error = err instanceof Error ? err.message : String(err);
-  } finally {
-    if (reqId === sessionReqSeq) {
-      state.sessionLoading = false;
-      render();
-    }
-  }
-}
-
-async function loadDiskStats(force = false): Promise<void> {
-  if (state.diskStats && !force) return;
-  state.error = "";
-  state.diskLoading = true;
-  render();
-  try {
-    const res = await app.callServerTool({
-      name: "get_disk_cache_stats",
-      arguments: {},
+      name: "get_quota_audit_data",
+      arguments: {
+        range: state.range,
+        includeSubagents: state.includeSubagents,
+      },
     });
     if (res.structuredContent) {
-      state.diskStats = res.structuredContent as unknown as DiskStatsData;
+      state.quota = res.structuredContent as unknown as QuotaPayload;
     }
   } catch (err) {
-    state.error = err instanceof Error ? err.message : String(err);
+    state.quotaError = err instanceof Error ? err.message : String(err);
   } finally {
-    state.diskLoading = false;
+    state.quotaLoading = false;
     render();
   }
 }
 
-async function savePricing(resetToDefault: boolean): Promise<void> {
-  state.error = "";
-  state.pricingNotice = "";
-  state.pricingError = "";
-
-  if (!resetToDefault) {
-    const inputs = document.querySelectorAll<HTMLInputElement>(".price-input");
-    for (const inp of inputs) {
-      const raw = inp.value.trim();
-      const num = Number(raw);
-      if (raw === "" || !Number.isFinite(num) || num < 0 || num > 10000) {
-        state.pricingError = "单价需为 0 至 10000 之间的有效数字，请检查空值或越界输入";
-        render();
-        return;
+async function collectQuotaNow(): Promise<void> {
+  state.quotaCollecting = true;
+  state.quotaError = "";
+  state.quotaNotice = "";
+  syncLoadingUi();
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "refresh_quota_snapshot",
+      arguments: {
+        force: true,
+        range: state.range,
+        includeSubagents: state.includeSubagents,
+      },
+    });
+    if (res.structuredContent) {
+      const sc = res.structuredContent as unknown as QuotaPayload & {
+        collectResult?: { collected: boolean; reason?: string; error?: string; waitMs?: number };
+      };
+      state.quota = {
+        collectorStatus: sc.collectorStatus,
+        report: sc.report,
+      };
+      if (sc.collectResult?.collected) {
+        state.quotaNotice = "已更新最新官方额度";
+      } else if (sc.collectResult?.reason === "interval" || sc.collectResult?.reason === "leased") {
+        state.quotaNotice = `刚采集过，约 ${Math.ceil((sc.collectResult.waitMs ?? 10000) / 1000)} 秒后再试`;
+      } else if (sc.collectResult?.error) {
+        state.quotaError = sc.collectResult.error;
       }
     }
-  }
-
-  try {
-    await app.callServerTool({
-      name: "save_pricing_config",
-      arguments: resetToDefault
-        ? { resetToDefault: true }
-        : { prices: state.pricingDraft ?? {} },
-    });
-    state.pricingNotice = resetToDefault ? "已恢复默认单价并重算" : "已保存单价并重算";
-    await fetchDashboard();
   } catch (err) {
-    state.pricingError = err instanceof Error ? err.message : String(err);
+    state.quotaError = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.quotaCollecting = false;
     render();
   }
+}
+
+async function refreshAllWithQuota(): Promise<void> {
+  state.quotaError = "";
+  state.quotaNotice = "";
+  await Promise.all([fetchDashboard(), fetchQuota()]);
+  await collectQuotaNow();
+}
+
+function refreshCachedViews(): void {
+  void Promise.all([fetchDashboard(), fetchQuota()]);
 }
 
 function bindGlobalControls(): void {
-  document.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>(".topbar-controls .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.range as RangeKey | undefined;
       if (!next || next === state.range) return;
       state.range = next;
-      document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".topbar-controls .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      void fetchDashboard();
+      refreshCachedViews();
     });
   });
 
   const subToggle = document.getElementById("toggle-subagents") as HTMLInputElement | null;
   subToggle?.addEventListener("change", () => {
     state.includeSubagents = subToggle.checked;
-    void fetchDashboard();
+    refreshCachedViews();
   });
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
-    void fetchDashboard();
-  });
-
-  document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tab = btn.dataset.tab as TabKey | undefined;
-      if (!tab) return;
-      state.tab = tab;
-      state.error = "";
-      state.pricingNotice = "";
-      state.pricingError = "";
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      if (tab === "disk" && !state.diskStats) {
-        void loadDiskStats(false);
-      } else {
-        render();
-      }
-    });
+    void refreshAllWithQuota();
   });
 }
 
@@ -975,7 +803,7 @@ async function boot(): Promise<void> {
       const sub = (args as Record<string, unknown>).includeSubagents;
       if (r === "today" || r === "7d" || r === "30d" || r === "all") {
         state.range = r;
-        document.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach((b) => {
+        document.querySelectorAll<HTMLButtonElement>(".topbar-controls .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.range === r);
         });
       }
@@ -988,12 +816,17 @@ async function boot(): Promise<void> {
   };
 
   app.ontoolresult = (result) => {
-    if (result?.structuredContent) {
-      state.dashboard = result.structuredContent as unknown as DashboardData;
-      state.range = state.dashboard.meta.range;
-      state.includeSubagents = state.dashboard.meta.includeSubagents;
-      state.pricingDraft = null;
-      document.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach((b) => {
+    const sc = result?.structuredContent as
+      | (DashboardData & { quotaAudit?: QuotaPayload })
+      | undefined;
+    if (sc && sc.kpi) {
+      state.dashboard = sc;
+      state.range = sc.meta.range;
+      state.includeSubagents = sc.meta.includeSubagents;
+      if (sc.quotaAudit) {
+        state.quota = sc.quotaAudit;
+      }
+      document.querySelectorAll<HTMLButtonElement>(".topbar-controls .seg-btn").forEach((b) => {
         b.classList.toggle("active", b.dataset.range === state.range);
       });
       const el = document.getElementById("toggle-subagents") as HTMLInputElement | null;
@@ -1009,9 +842,29 @@ async function boot(): Promise<void> {
   await app.connect();
   syncHostTheme();
 
-  if (!state.dashboard) {
-    await fetchDashboard();
+  // Give host 40ms to deliver initial ontoolresult before triggering fallback fetch
+  if (!state.dashboard || !state.quota) {
+    await new Promise((r) => setTimeout(r, 40));
   }
+
+  const pendingInit: Array<Promise<void>> = [];
+  if (!state.dashboard) pendingInit.push(fetchDashboard());
+  if (!state.quota) pendingInit.push(fetchQuota());
+  if (pendingInit.length > 0) {
+    await Promise.all(pendingInit);
+  }
+
+  // Silently sync cached snapshots & refresh countdowns every 60s while panel is open
+  setInterval(() => {
+    if (
+      document.visibilityState === "visible" &&
+      !state.loading &&
+      !state.quotaLoading &&
+      !state.quotaCollecting
+    ) {
+      refreshCachedViews();
+    }
+  }, 60_000);
 }
 
 void boot();

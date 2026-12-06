@@ -3,8 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { parsePb, pbBytes, pbString, pbTimestamp, pbVarint } from "./proto.js";
-import { matchModelPrice, type ModelPrice, type PricingMap } from "./pricing.js";
+import {
+  classifyQuotaGroup,
+  matchModelPrice,
+  normalizeModelFamily,
+  type ModelPrice,
+  type PricingMap,
+  type QuotaGroupKey,
+} from "./pricing.js";
 
 export type TimeRange = "today" | "7d" | "30d" | "all";
 
@@ -28,6 +36,7 @@ export interface RawCallRecord {
   output: number;
   thinking: number;
   ts: number; // unix seconds
+  doneTs: number; // unix seconds
   gapSec: number | null;
   ttftSec: number | null;
   reason: MissReason;
@@ -35,24 +44,192 @@ export interface RawCallRecord {
   prevModel: string;
   dedupKey: string;
   isSubagent: boolean;
+  visibleOutput: number;
 }
 
 export interface CompactEvent {
   stepIdx: number;
+  startTs: number;
   ts: number;
+  model: string;
   inputUncached: number;
   output: number;
   durSec: number;
 }
 
+export interface AuditLedgerCall {
+  cid: string;
+  gidx: number;
+  model: string;
+  modelFamily: string;
+  quotaGroup: QuotaGroupKey;
+  sourceType: "generation" | "compaction";
+  uncached: number;
+  cached: number;
+  totalIn: number;
+  output: number;
+  visibleOutput: number;
+  thinking: number;
+  ts: number;
+  doneTs: number;
+  dedupKey: string;
+  isSubagent: boolean;
+}
+
 interface ParsedDbEntry {
   cid: string;
   dbMtimeMs: number;
+  dbSize: number;
   walMtimeMs: number;
+  walSize: number;
   calls: RawCallRecord[];
   compacts: CompactEvent[];
   firstTs: number;
   lastTs: number;
+}
+
+const PARSE_CACHE_SCHEMA_VER = 2;
+
+const MISS_REASON_LIST: MissReason[] = [
+  "normal_hit",
+  "model_switch_miss",
+  "idle_ttl_miss",
+  "short_gap_full_miss",
+  "short_gap_partial_drop",
+  "cold_start",
+  "model_switch_hit",
+  "compaction",
+];
+const MISS_REASON_IDX = new Map<MissReason, number>(MISS_REASON_LIST.map((r, i) => [r, i]));
+
+interface CompactDbPayload {
+  m: string[];
+  c: Array<
+    [
+      number, // gidx
+      number, // model idx
+      number, // uncached
+      number, // cached
+      number, // output
+      number, // thinking
+      number, // ts
+      number, // doneTs
+      number | null, // gapSec
+      number | null, // ttftSec
+      number, // reasonIdx
+      number, // switched (0/1)
+      number, // prevModel idx
+      string, // dedupKey
+    ]
+  >;
+  cp: Array<
+    [
+      number, // stepIdx
+      number, // startTs
+      number, // ts
+      number, // model idx
+      number, // inputUncached
+      number, // output
+      number, // durSec
+    ]
+  >;
+  f: number;
+  l: number;
+}
+
+function encodeEntryCompact(e: ParsedDbEntry): string {
+  const strMap = new Map<string, number>([["", 0]]);
+  const m: string[] = [""];
+  const intern = (s: string): number => {
+    const hit = strMap.get(s);
+    if (hit !== undefined) return hit;
+    const idx = m.length;
+    m.push(s);
+    strMap.set(s, idx);
+    return idx;
+  };
+  const c: CompactDbPayload["c"] = e.calls.map((x) => [
+    x.gidx,
+    intern(x.model),
+    x.uncached,
+    x.cached,
+    x.output,
+    x.thinking,
+    Math.round(x.ts * 1000) / 1000,
+    Math.round(x.doneTs * 1000) / 1000,
+    x.gapSec === null ? null : Math.round(x.gapSec * 100) / 100,
+    x.ttftSec,
+    MISS_REASON_IDX.get(x.reason) ?? 0,
+    x.switched ? 1 : 0,
+    intern(x.prevModel),
+    x.dedupKey,
+  ]);
+  const cp: CompactDbPayload["cp"] = e.compacts.map((x) => [
+    x.stepIdx,
+    Math.round(x.startTs * 1000) / 1000,
+    Math.round(x.ts * 1000) / 1000,
+    intern(x.model),
+    x.inputUncached,
+    x.output,
+    x.durSec,
+  ]);
+  return JSON.stringify({ m, c, cp, f: e.firstTs, l: e.lastTs } satisfies CompactDbPayload);
+}
+
+function decodeEntryCompact(
+  cid: string,
+  dbInfo: { mtimeMs: number; size: number },
+  walInfo: { mtimeMs: number; size: number },
+  isSubagent: boolean,
+  rawJson: string
+): ParsedDbEntry {
+  const p = JSON.parse(rawJson) as CompactDbPayload;
+  const calls: RawCallRecord[] = p.c.map((t) => {
+    const uncached = t[2];
+    const cached = t[3];
+    const output = t[4];
+    const thinking = t[5];
+    return {
+      cid,
+      gidx: t[0],
+      model: p.m[t[1]] || "unknown",
+      uncached,
+      cached,
+      totalIn: uncached + cached,
+      output,
+      visibleOutput: Math.max(0, output - thinking),
+      thinking,
+      ts: t[6],
+      doneTs: t[7],
+      gapSec: t[8],
+      ttftSec: t[9],
+      reason: MISS_REASON_LIST[t[10]] ?? "normal_hit",
+      switched: t[11] === 1,
+      prevModel: p.m[t[12]] ?? "",
+      dedupKey: t[13],
+      isSubagent,
+    };
+  });
+  const compacts: CompactEvent[] = p.cp.map((t) => ({
+    stepIdx: t[0],
+    startTs: t[1],
+    ts: t[2],
+    model: p.m[t[3]] || "unknown",
+    inputUncached: t[4],
+    output: t[5],
+    durSec: t[6],
+  }));
+  return {
+    cid,
+    dbMtimeMs: dbInfo.mtimeMs,
+    dbSize: dbInfo.size,
+    walMtimeMs: walInfo.mtimeMs,
+    walSize: walInfo.size,
+    calls,
+    compacts,
+    firstTs: p.f,
+    lastTs: p.l,
+  };
 }
 
 interface ConvSummaryMeta {
@@ -96,24 +273,272 @@ function getRangeCutoffSec(range: TimeRange, nowSec: number): number {
   return todayMidnight - 29 * 86400;
 }
 
-function safeStatMtime(filePath: string): number {
+function safeStatInfo(filePath: string): { mtimeMs: number; size: number } {
   try {
-    return fs.statSync(filePath).mtimeMs;
+    const st = fs.statSync(filePath);
+    return { mtimeMs: st.mtimeMs, size: st.size };
   } catch {
-    return 0;
+    return { mtimeMs: 0, size: 0 };
   }
+}
+
+function safeWalInfo(dbPath: string): { mtimeMs: number; size: number } {
+  const info = safeStatInfo(`${dbPath}-wal`);
+  // Ignore 0-byte -wal files created by SQLite read-only opens so they never bust cache
+  if (info.size <= 0) return { mtimeMs: 0, size: 0 };
+  return info;
+}
+
+function openSqliteReadOnly(dbPath: string, walSize: number): DatabaseSync {
+  if (walSize <= 0) {
+    try {
+      return new DatabaseSync(`${pathToFileURL(dbPath).href}?immutable=1`, { readOnly: true });
+    } catch {
+      // Fall back to standard read-only mode if URI open fails
+    }
+  }
+  return new DatabaseSync(dbPath, { readOnly: true });
 }
 
 export class AntigravityAnalyzer {
   private readonly dbCache = new Map<string, ParsedDbEntry>();
+  private readonly antigravityHome: string;
+  private readonly conversationsDir: string;
+  private readonly summariesDbPath: string;
+  private cacheDb: DatabaseSync | null = null;
+  private diskBulkLoaded = false;
+  private diskBulkMap: Map<
+    string,
+    {
+      schemaVer: number;
+      dbMtimeMs: number;
+      dbSize: number;
+      walMtimeMs: number;
+      walSize: number;
+      payloadJson: string;
+    }
+  > | null = null;
+  private summariesCache: {
+    dbMtimeMs: number;
+    dbSize: number;
+    walMtimeMs: number;
+    walSize: number;
+    map: Map<string, ConvSummaryMeta>;
+  } | null = null;
+
+  constructor(options?: { antigravityHome?: string; cacheDbPath?: string }) {
+    this.antigravityHome = options?.antigravityHome ?? ANTIGRAVITY_HOME;
+    this.conversationsDir = path.join(this.antigravityHome, "conversations");
+    this.summariesDbPath = path.join(this.antigravityHome, "conversation_summaries.db");
+    if (options?.cacheDbPath) {
+      this.initParseCacheDb(options.cacheDbPath);
+    }
+  }
+
+  private initParseCacheDb(cacheDbPath: string): void {
+    try {
+      fs.mkdirSync(path.dirname(cacheDbPath), { recursive: true });
+      const db = new DatabaseSync(cacheDbPath);
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS conv_parse_cache (
+          cid TEXT PRIMARY KEY,
+          schema_ver INTEGER NOT NULL,
+          db_mtime_ms REAL NOT NULL,
+          db_size INTEGER NOT NULL,
+          wal_mtime_ms REAL NOT NULL,
+          wal_size INTEGER NOT NULL,
+          payload_json TEXT NOT NULL
+        );
+        DELETE FROM conv_parse_cache WHERE schema_ver != ${PARSE_CACHE_SCHEMA_VER};
+      `);
+      this.cacheDb = db;
+    } catch {
+      this.cacheDb = null;
+    }
+  }
+
+  public close(): void {
+    try {
+      this.cacheDb?.close();
+    } catch {
+      // ignore
+    }
+    this.cacheDb = null;
+  }
+
+  private ensureDiskBulkLoaded(): void {
+    if (this.diskBulkLoaded || !this.cacheDb) return;
+    this.diskBulkLoaded = true;
+    try {
+      const rows = this.cacheDb
+        .prepare(
+          `SELECT cid, schema_ver, db_mtime_ms, db_size, wal_mtime_ms, wal_size, payload_json
+           FROM conv_parse_cache WHERE schema_ver = ?`
+        )
+        .all(PARSE_CACHE_SCHEMA_VER) as Array<{
+        cid: string;
+        schema_ver: number;
+        db_mtime_ms: number;
+        db_size: number;
+        wal_mtime_ms: number;
+        wal_size: number;
+        payload_json: string;
+      }>;
+      const map = new Map<
+        string,
+        {
+          schemaVer: number;
+          dbMtimeMs: number;
+          dbSize: number;
+          walMtimeMs: number;
+          walSize: number;
+          payloadJson: string;
+        }
+      >();
+      for (const r of rows) {
+        map.set(r.cid, {
+          schemaVer: r.schema_ver,
+          dbMtimeMs: r.db_mtime_ms,
+          dbSize: r.db_size,
+          walMtimeMs: r.wal_mtime_ms,
+          walSize: r.wal_size,
+          payloadJson: r.payload_json,
+        });
+      }
+      this.diskBulkMap = map;
+    } catch {
+      this.diskBulkMap = null;
+    }
+  }
+
+  private readDiskCache(
+    cid: string,
+    dbInfo: { mtimeMs: number; size: number },
+    walInfo: { mtimeMs: number; size: number },
+    isSubagent: boolean
+  ): ParsedDbEntry | null {
+    if (!this.cacheDb) return null;
+    try {
+      this.ensureDiskBulkLoaded();
+      const bulkRow = this.diskBulkMap?.get(cid);
+      if (bulkRow) {
+        if (
+          bulkRow.schemaVer !== PARSE_CACHE_SCHEMA_VER ||
+          bulkRow.dbMtimeMs !== dbInfo.mtimeMs ||
+          bulkRow.dbSize !== dbInfo.size ||
+          bulkRow.walMtimeMs !== walInfo.mtimeMs ||
+          bulkRow.walSize !== walInfo.size
+        ) {
+          return null;
+        }
+        const entry = decodeEntryCompact(cid, dbInfo, walInfo, isSubagent, bulkRow.payloadJson);
+        this.dbCache.set(cid, entry);
+        return entry;
+      }
+
+      const row = this.cacheDb
+        .prepare(
+          `SELECT schema_ver, db_mtime_ms, db_size, wal_mtime_ms, wal_size, payload_json
+           FROM conv_parse_cache WHERE cid = ?`
+        )
+        .get(cid) as
+        | {
+            schema_ver: number;
+            db_mtime_ms: number;
+            db_size: number;
+            wal_mtime_ms: number;
+            wal_size: number;
+            payload_json: string;
+          }
+        | undefined;
+      if (
+        !row ||
+        row.schema_ver !== PARSE_CACHE_SCHEMA_VER ||
+        row.db_mtime_ms !== dbInfo.mtimeMs ||
+        row.db_size !== dbInfo.size ||
+        row.wal_mtime_ms !== walInfo.mtimeMs ||
+        row.wal_size !== walInfo.size
+      ) {
+        return null;
+      }
+      const entry = decodeEntryCompact(cid, dbInfo, walInfo, isSubagent, row.payload_json);
+      this.dbCache.set(cid, entry);
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  private flushDiskCache(entries: ParsedDbEntry[]): void {
+    if (!this.cacheDb || entries.length === 0) return;
+    try {
+      this.cacheDb.exec("BEGIN IMMEDIATE");
+      const stmt = this.cacheDb.prepare(
+        `INSERT INTO conv_parse_cache (
+          cid, schema_ver, db_mtime_ms, db_size, wal_mtime_ms, wal_size, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(cid) DO UPDATE SET
+          schema_ver = excluded.schema_ver,
+          db_mtime_ms = excluded.db_mtime_ms,
+          db_size = excluded.db_size,
+          wal_mtime_ms = excluded.wal_mtime_ms,
+          wal_size = excluded.wal_size,
+          payload_json = excluded.payload_json`
+      );
+      for (const e of entries) {
+        const encoded = encodeEntryCompact(e);
+        stmt.run(
+          e.cid,
+          PARSE_CACHE_SCHEMA_VER,
+          e.dbMtimeMs,
+          e.dbSize,
+          e.walMtimeMs,
+          e.walSize,
+          encoded
+        );
+        if (this.diskBulkMap) {
+          this.diskBulkMap.set(e.cid, {
+            schemaVer: PARSE_CACHE_SCHEMA_VER,
+            dbMtimeMs: e.dbMtimeMs,
+            dbSize: e.dbSize,
+            walMtimeMs: e.walMtimeMs,
+            walSize: e.walSize,
+            payloadJson: encoded,
+          });
+        }
+      }
+      this.cacheDb.exec("COMMIT");
+    } catch {
+      try {
+        this.cacheDb.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   private loadSummariesMeta(): Map<string, ConvSummaryMeta> {
-    const map = new Map<string, ConvSummaryMeta>();
-    if (!fs.existsSync(SUMMARIES_DB_PATH)) return map;
+    const dbInfo = safeStatInfo(this.summariesDbPath);
+    if (dbInfo.mtimeMs <= 0) return new Map();
+    const walInfo = safeWalInfo(this.summariesDbPath);
 
+    if (
+      this.summariesCache &&
+      this.summariesCache.dbMtimeMs === dbInfo.mtimeMs &&
+      this.summariesCache.dbSize === dbInfo.size &&
+      this.summariesCache.walMtimeMs === walInfo.mtimeMs &&
+      this.summariesCache.walSize === walInfo.size
+    ) {
+      return this.summariesCache.map;
+    }
+
+    const map = new Map<string, ConvSummaryMeta>();
     let db: DatabaseSync | null = null;
     try {
-      db = new DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+      db = openSqliteReadOnly(this.summariesDbPath, walInfo.size);
       const rows = db
         .prepare(
           "SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries"
@@ -147,6 +572,7 @@ export class AntigravityAnalyzer {
       }
     } catch {
       // ignore if summaries DB is temporarily locked
+      return this.summariesCache?.map ?? map;
     } finally {
       try {
         db?.close();
@@ -154,27 +580,46 @@ export class AntigravityAnalyzer {
         // ignore
       }
     }
+    this.summariesCache = {
+      dbMtimeMs: dbInfo.mtimeMs,
+      dbSize: dbInfo.size,
+      walMtimeMs: walInfo.mtimeMs,
+      walSize: walInfo.size,
+      map,
+    };
     return map;
   }
 
   private parseConversationDb(
     cid: string,
     dbPath: string,
-    isSubagent: boolean
+    isSubagent: boolean,
+    pendingDiskWrites?: ParsedDbEntry[]
   ): ParsedDbEntry | null {
-    const dbMtimeMs = safeStatMtime(dbPath);
-    if (dbMtimeMs <= 0) return null;
-    const walMtimeMs = safeStatMtime(`${dbPath}-wal`);
+    const dbInfo = safeStatInfo(dbPath);
+    if (dbInfo.mtimeMs <= 0) return null;
+    const walInfo = safeWalInfo(dbPath);
 
     const cached = this.dbCache.get(cid);
-    if (cached && cached.dbMtimeMs === dbMtimeMs && cached.walMtimeMs === walMtimeMs) {
+    if (
+      cached &&
+      cached.dbMtimeMs === dbInfo.mtimeMs &&
+      cached.dbSize === dbInfo.size &&
+      cached.walMtimeMs === walInfo.mtimeMs &&
+      cached.walSize === walInfo.size
+    ) {
       for (const c of cached.calls) c.isSubagent = isSubagent;
       return cached;
     }
 
+    const diskHit = this.readDiskCache(cid, dbInfo, walInfo, isSubagent);
+    if (diskHit) {
+      return diskHit;
+    }
+
     let db: DatabaseSync | null = null;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
+      db = openSqliteReadOnly(dbPath, walInfo.size);
 
       const stepTs = new Map<number, number>();
       const stepByBot = new Map<
@@ -225,7 +670,9 @@ export class AntigravityAnalyzer {
           }
           compacts.push({
             stepIdx: row.idx,
+            startTs: ts || doneTs,
             ts: doneTs || ts,
+            model: "unknown",
             inputUncached,
             output,
             durSec: ts > 0 && doneTs > ts ? Math.round(doneTs - ts) : 0,
@@ -242,6 +689,7 @@ export class AntigravityAnalyzer {
         .all() as Array<{ idx: number; data: Uint8Array | null }>;
 
       const calls: RawCallRecord[] = [];
+      const callStepRefs: Array<{ stepIdx: number | null; ts: number; model: string }> = [];
       let prev: {
         model: string;
         totalIn: number;
@@ -286,10 +734,12 @@ export class AntigravityAnalyzer {
         const respId = pbString(m4, 11);
 
         let ts = 0;
+        let doneTs = 0;
         let ttftSec: number | null = null;
         const stepTiming = botId ? stepByBot.get(botId) : undefined;
         if (stepTiming) {
           ts = stepTiming.ts;
+          doneTs = stepTiming.doneTs > 0 ? stepTiming.doneTs : ts;
           if (ts > 0 && stepTiming.firstTokenTs > ts) {
             const diff = stepTiming.firstTokenTs - ts;
             if (diff < 180) ttftSec = Math.round(diff * 100) / 100;
@@ -307,8 +757,10 @@ export class AntigravityAnalyzer {
             }
             stepTs.set(lastStepIndex, ts);
           }
+          doneTs = ts;
         }
         if (ts > 0 && (firstTs === 0 || ts < firstTs)) firstTs = ts;
+        if (doneTs > lastTs) lastTs = doneTs;
         if (ts > lastTs) lastTs = ts;
 
         const gapSec =
@@ -340,6 +792,7 @@ export class AntigravityAnalyzer {
         }
 
         const dedupKey = respId || botId || `${cid}:${row.idx}`;
+        const visibleOutput = Math.max(0, output - thinking);
         calls.push({
           cid,
           gidx: row.idx,
@@ -348,8 +801,10 @@ export class AntigravityAnalyzer {
           cached,
           totalIn,
           output,
+          visibleOutput,
           thinking,
           ts,
+          doneTs: doneTs > 0 ? doneTs : ts,
           gapSec,
           ttftSec,
           reason,
@@ -358,20 +813,44 @@ export class AntigravityAnalyzer {
           dedupKey,
           isSubagent,
         });
+        callStepRefs.push({ stepIdx: lastStepIndex, ts, model });
 
         prev = { model, totalIn, ts };
       }
 
+      // Inherit model for /compact (step_type = 23) from preceding generation in same DB
+      for (const cp of compacts) {
+        let inferredModel = "";
+        for (const ref of callStepRefs) {
+          if (ref.stepIdx !== null && ref.stepIdx <= cp.stepIdx) {
+            inferredModel = ref.model;
+          } else if (ref.stepIdx === null && ref.ts > 0 && cp.ts > 0 && ref.ts <= cp.ts) {
+            inferredModel = ref.model;
+          }
+        }
+        if (!inferredModel && callStepRefs.length > 0) {
+          inferredModel = callStepRefs[0].model;
+        }
+        if (inferredModel) cp.model = inferredModel;
+      }
+
       const entry: ParsedDbEntry = {
         cid,
-        dbMtimeMs,
-        walMtimeMs,
+        dbMtimeMs: dbInfo.mtimeMs,
+        dbSize: dbInfo.size,
+        walMtimeMs: walInfo.mtimeMs,
+        walSize: walInfo.size,
         calls,
         compacts,
-        firstTs: firstTs > 0 ? firstTs : Math.floor(dbMtimeMs / 1000),
+        firstTs: firstTs > 0 ? firstTs : Math.floor(dbInfo.mtimeMs / 1000),
         lastTs,
       };
       this.dbCache.set(cid, entry);
+      if (pendingDiskWrites) {
+        pendingDiskWrites.push(entry);
+      } else {
+        this.flushDiskCache([entry]);
+      }
       return entry;
     } catch {
       return null;
@@ -388,15 +867,16 @@ export class AntigravityAnalyzer {
     cid: string,
     dbPath: string,
     isSubagent: boolean,
-    minMtimeMs: number
+    minMtimeMs: number,
+    pendingDiskWrites: ParsedDbEntry[]
   ): ParsedDbEntry | null {
-    const dbMtimeMs = safeStatMtime(dbPath);
-    if (dbMtimeMs <= 0) return null;
-    const walMtimeMs = safeStatMtime(`${dbPath}-wal`);
-    if (minMtimeMs > 0 && Math.max(dbMtimeMs, walMtimeMs) < minMtimeMs) {
+    const dbInfo = safeStatInfo(dbPath);
+    if (dbInfo.mtimeMs <= 0) return null;
+    const walInfo = safeWalInfo(dbPath);
+    if (minMtimeMs > 0 && Math.max(dbInfo.mtimeMs, walInfo.mtimeMs) < minMtimeMs) {
       return null;
     }
-    return this.parseConversationDb(cid, dbPath, isSubagent);
+    return this.parseConversationDb(cid, dbPath, isSubagent, pendingDiskWrites);
   }
 
   private scanAll(minMtimeMs = 0): {
@@ -405,24 +885,30 @@ export class AntigravityAnalyzer {
   } {
     const summaries = this.loadSummariesMeta();
     const entries: ParsedDbEntry[] = [];
-    if (!fs.existsSync(CONVERSATIONS_DIR)) return { summaries, entries };
+    if (!fs.existsSync(this.conversationsDir)) return { summaries, entries };
 
     let files: string[] = [];
     try {
-      files = fs.readdirSync(CONVERSATIONS_DIR).filter((f) => f.endsWith(".db"));
+      files = fs.readdirSync(this.conversationsDir).filter((f) => f.endsWith(".db"));
     } catch {
       return { summaries, entries };
     }
 
     const activeIds = new Set<string>();
+    const pendingDiskWrites: ParsedDbEntry[] = [];
     for (const file of files) {
       const cid = file.slice(0, -3);
       activeIds.add(cid);
-      const dbPath = path.join(CONVERSATIONS_DIR, file);
+      const dbPath = path.join(this.conversationsDir, file);
       const isSub = summaries.get(cid)?.isSubagent ?? false;
-      const entry = this.parseConversationDbIfNeeded(cid, dbPath, isSub, minMtimeMs);
+      const entry = this.parseConversationDbIfNeeded(cid, dbPath, isSub, minMtimeMs, pendingDiskWrites);
       if (entry) entries.push(entry);
     }
+
+    if (pendingDiskWrites.length > 0) {
+      this.flushDiskCache(pendingDiskWrites);
+    }
+    this.diskBulkMap = null; // Free transient bulk JSON map once dbCache is warmed
 
     // Prune deleted DBs from cache
     for (const cachedCid of this.dbCache.keys()) {
@@ -847,7 +1333,7 @@ export class AntigravityAnalyzer {
         compacts: [],
       };
     }
-    const dbPath = path.join(CONVERSATIONS_DIR, `${cleanId}.db`);
+    const dbPath = path.join(this.conversationsDir, `${cleanId}.db`);
     const summaries = this.loadSummariesMeta();
     const meta = summaries.get(cleanId);
     const entry = this.parseConversationDb(cleanId, dbPath, meta?.isSubagent ?? false);
@@ -925,6 +1411,136 @@ export class AntigravityAnalyzer {
       turns,
       compacts: entry.compacts,
     };
+  }
+
+  public getConversationDirFingerprint(): string {
+    const sumDb = safeStatInfo(this.summariesDbPath);
+    const sumWal = safeWalInfo(this.summariesDbPath);
+    let count = 0;
+    let maxMtime = Math.max(sumDb.mtimeMs, sumWal.mtimeMs);
+    let totalBytes = sumDb.size + sumWal.size;
+    if (fs.existsSync(this.conversationsDir)) {
+      try {
+        const files = fs.readdirSync(this.conversationsDir);
+        for (const f of files) {
+          if (f.endsWith(".db")) {
+            count += 1;
+            const info = safeStatInfo(path.join(this.conversationsDir, f));
+            if (info.mtimeMs > maxMtime) maxMtime = info.mtimeMs;
+            totalBytes += info.size;
+          } else if (f.endsWith(".db-wal")) {
+            const info = safeStatInfo(path.join(this.conversationsDir, f));
+            if (info.size > 0) {
+              if (info.mtimeMs > maxMtime) maxMtime = info.mtimeMs;
+              totalBytes += info.size;
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return `${count}:${Math.round(maxMtime)}:${totalBytes}`;
+  }
+
+  public getLastActivityMs(): number {
+    if (!fs.existsSync(this.conversationsDir)) return 0;
+    let maxMs = 0;
+    try {
+      const files = fs.readdirSync(this.conversationsDir);
+      for (const file of files) {
+        if (!file.endsWith(".db") && !file.endsWith(".db-wal")) continue;
+        const info = safeStatInfo(path.join(this.conversationsDir, file));
+        if (file.endsWith(".db-wal") && info.size <= 0) continue;
+        if (info.mtimeMs > maxMs) maxMs = info.mtimeMs;
+      }
+    } catch {
+      return 0;
+    }
+    return maxMs;
+  }
+
+  public getAuditLedgerCalls(options: {
+    startSec: number;
+    endSec: number;
+    includeSubagents?: boolean;
+  }): AuditLedgerCall[] {
+    const includeSubagents = options.includeSubagents ?? true;
+    const minMtimeMs = options.startSec > 0 ? Math.max(0, (options.startSec - 3600) * 1000) : 0;
+    const { summaries, entries } = this.scanAll(minMtimeMs);
+
+    const sortedEntries = [...entries].sort(
+      (a, b) => a.firstTs - b.firstTs || a.cid.localeCompare(b.cid)
+    );
+    const seenKeys = new Set<string>();
+    const ledger: AuditLedgerCall[] = [];
+
+    for (const entry of sortedEntries) {
+      const isSub = summaries.get(entry.cid)?.isSubagent ?? false;
+      if (!includeSubagents && isSub) continue;
+
+      for (const c of entry.calls) {
+        if (seenKeys.has(c.dedupKey)) continue;
+        seenKeys.add(c.dedupKey);
+        if (c.ts <= 0 && c.doneTs <= 0) continue;
+        const doneTs = c.doneTs > 0 ? c.doneTs : c.ts;
+        const startTs = c.ts > 0 ? c.ts : doneTs;
+        if (options.startSec > 0 && doneTs < options.startSec - 300) continue;
+        if (options.endSec > 0 && startTs > options.endSec + 300) continue;
+
+        ledger.push({
+          cid: c.cid,
+          gidx: c.gidx,
+          model: c.model,
+          modelFamily: normalizeModelFamily(c.model),
+          quotaGroup: classifyQuotaGroup(c.model),
+          sourceType: "generation",
+          uncached: c.uncached,
+          cached: c.cached,
+          totalIn: c.totalIn,
+          output: c.output,
+          visibleOutput: c.visibleOutput,
+          thinking: c.thinking,
+          ts: startTs,
+          doneTs,
+          dedupKey: c.dedupKey,
+          isSubagent: isSub,
+        });
+      }
+
+      for (const cp of entry.compacts) {
+        const dedupKey = `${entry.cid}:compact:${cp.stepIdx}`;
+        if (seenKeys.has(dedupKey)) continue;
+        seenKeys.add(dedupKey);
+        const doneTs = cp.ts;
+        const startTs = cp.startTs > 0 ? cp.startTs : doneTs;
+        if (doneTs <= 0 && startTs <= 0) continue;
+        if (options.startSec > 0 && doneTs < options.startSec - 300) continue;
+        if (options.endSec > 0 && startTs > options.endSec + 300) continue;
+
+        ledger.push({
+          cid: entry.cid,
+          gidx: cp.stepIdx,
+          model: cp.model || "unknown",
+          modelFamily: normalizeModelFamily(cp.model || "unknown"),
+          quotaGroup: classifyQuotaGroup(cp.model || "unknown"),
+          sourceType: "compaction",
+          uncached: cp.inputUncached,
+          cached: 0,
+          totalIn: cp.inputUncached,
+          output: cp.output,
+          visibleOutput: cp.output,
+          thinking: 0,
+          ts: startTs,
+          doneTs,
+          dedupKey,
+          isSubagent: isSub,
+        });
+      }
+    }
+
+    ledger.sort((a, b) => a.doneTs - b.doneTs || a.ts - b.ts || a.gidx - b.gidx);
+    return ledger;
   }
 
   public getDiskCacheStats() {

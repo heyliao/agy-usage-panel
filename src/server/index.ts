@@ -11,12 +11,21 @@ import {
 import { z } from "zod";
 import { AntigravityAnalyzer, type TimeRange } from "./analyzer.js";
 import {
+  AUDIT_BASELINE_PRICING,
   DEFAULT_PRICING,
   loadPricingConfig,
   resolveDataDir,
   savePricingConfig,
   type PricingMap,
 } from "./pricing.js";
+import {
+  runQuotaAudit,
+  serializeAuditCsv,
+  serializeAuditJson,
+  type AuditRunOptions,
+} from "./quota-audit-engine.js";
+import { QuotaCollector } from "./quota-collector.js";
+import { QuotaStore } from "./quota-store.js";
 
 const APP_URI = "ui://agy-usage/app.html";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,10 +60,15 @@ function buildDashboardPayload(
   range: TimeRange,
   includeSubagents: boolean
 ) {
+  const localLogCapturedAtMs = Date.now();
   const pricing = loadPricingConfig(dataDir);
   const dashboard = analyzer.getDashboardData({ range, includeSubagents }, pricing.prices);
   return {
     ...dashboard,
+    meta: {
+      ...dashboard.meta,
+      localLogCapturedAtMs,
+    },
     pricing: {
       prices: pricing.prices,
       defaults: DEFAULT_PRICING,
@@ -64,9 +78,199 @@ function buildDashboardPayload(
   };
 }
 
+function buildQuotaAuditPayload(
+  analyzer: AntigravityAnalyzer,
+  store: QuotaStore,
+  options?: {
+    range?: TimeRange;
+    includeSubagents?: boolean;
+    groupFilter?: "all" | "gemini" | "3p";
+    windowFilter?: "all" | "weekly" | "5h";
+    accountFilter?: string;
+    planFilter?: string;
+  }
+) {
+  const nowMs = Date.now();
+  const range: TimeRange = options?.range ?? "30d";
+  const includeSubagents = options?.includeSubagents ?? true;
+  let startMs = 0;
+  if (range === "today") {
+    const d = new Date(nowMs);
+    startMs = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  } else if (range === "7d") {
+    startMs = nowMs - 7 * 86_400_000;
+  } else if (range === "30d") {
+    startMs = nowMs - 30 * 86_400_000;
+  }
+
+  const bucketSnaps = store.queryBucketSnapshots({ startMs, endMs: nowMs + 60_000 });
+  const rawSnaps = store.queryRawSnapshots({ startMs, endMs: nowMs + 60_000, limit: 2000 });
+  const profile = store.getProfile();
+  const profileEvents = store.listProfileEvents(startMs, nowMs + 60_000);
+  const collectorStatus = store.getCollectorStatus();
+
+  let ledgerCalls: ReturnType<AntigravityAnalyzer["getAuditLedgerCalls"]> = [];
+  if (bucketSnaps.length > 0) {
+    const minSnapMs = bucketSnaps[0].capturedAtMs;
+    const maxSnapMs = bucketSnaps[bucketSnaps.length - 1].capturedAtMs;
+    ledgerCalls = analyzer.getAuditLedgerCalls({
+      startSec: Math.floor(minSnapMs / 1000) - 1800,
+      endSec: Math.ceil(Math.max(maxSnapMs, nowMs) / 1000) + 60,
+      includeSubagents,
+    });
+  }
+  const localLogCapturedAtMs = Date.now();
+
+  const auditOpts: AuditRunOptions & { rawSnapshots: typeof rawSnaps } = {
+    groupFilter: options?.groupFilter ?? "all",
+    windowFilter: options?.windowFilter ?? "all",
+    accountFilter: options?.accountFilter ?? "all",
+    planFilter: options?.planFilter ?? "all",
+    nowMs,
+    localLogCapturedAtMs,
+    baselinePricing: AUDIT_BASELINE_PRICING,
+    rawSnapshots: rawSnaps,
+  };
+
+  const report = runQuotaAudit(bucketSnaps, ledgerCalls, profile, profileEvents, auditOpts);
+  return {
+    report,
+    collectorStatus,
+    recentSnapshots: rawSnaps.slice(0, 50).map((r) => ({
+      id: r.id,
+      capturedAtMs: r.capturedAtMs,
+      quotaCapturedAtMs: r.quotaCapturedAtMs,
+      localLogCapturedAtMs: r.localLogCapturedAtMs,
+      localLogLatestCallMs: r.localLogLatestCallMs,
+      latencyMs: r.latencyMs,
+      status: r.status,
+      errorCode: r.errorCode,
+      deviceHash: r.deviceHash,
+      accountLabel: r.accountLabel,
+      planLabel: r.planLabel,
+    })),
+  };
+}
+
+type QuotaPayload = ReturnType<typeof buildQuotaAuditPayload>;
+type DashboardPayload = ReturnType<typeof buildDashboardPayload>;
+
+function trimQuotaPayloadForView(payload: QuotaPayload, maxIntervals = 300): QuotaPayload {
+  if (payload.report.intervals.length <= maxIntervals && payload.recentSnapshots.length <= 30) {
+    return payload;
+  }
+  return {
+    ...payload,
+    recentSnapshots: payload.recentSnapshots.slice(0, 30),
+    report: {
+      ...payload.report,
+      intervals: payload.report.intervals.slice(0, maxIntervals),
+    },
+  };
+}
+
 async function main() {
   const dataDir = resolveDataDir(parseCliDataDir(process.argv.slice(2)));
-  const analyzer = new AntigravityAnalyzer();
+  const analyzer = new AntigravityAnalyzer({
+    cacheDbPath: path.join(dataDir, "parse_cache.db"),
+  });
+  const quotaStore = new QuotaStore(dataDir);
+
+  const dashboardCache = new Map<
+    string,
+    { fingerprint: string; pricingSig: string; builtAtMs: number; payload: DashboardPayload }
+  >();
+  const quotaPayloadCache = new Map<
+    string,
+    { cacheKey: string; builtAtMs: number; payload: QuotaPayload }
+  >();
+
+  let cachedHtml: { mtimeMs: number; html: string } | null = null;
+  const readAppHtml = (): string => {
+    const htmlPath = resolveAppHtmlPath();
+    const mtimeMs = fs.statSync(htmlPath).mtimeMs;
+    if (cachedHtml && cachedHtml.mtimeMs === mtimeMs) return cachedHtml.html;
+    const html = fs.readFileSync(htmlPath, "utf-8");
+    cachedHtml = { mtimeMs, html };
+    return html;
+  };
+
+  const getCachedDashboard = (range: TimeRange, includeSubagents: boolean): DashboardPayload => {
+    const key = `${range}|${includeSubagents ? 1 : 0}`;
+    const fp = analyzer.getConversationDirFingerprint();
+    const pricing = loadPricingConfig(dataDir);
+    const pricingSig = JSON.stringify(pricing.prices);
+    const now = Date.now();
+    const hit = dashboardCache.get(key);
+    if (hit && hit.fingerprint === fp && hit.pricingSig === pricingSig && now - hit.builtAtMs < 60_000) {
+      return hit.payload;
+    }
+    const payload = buildDashboardPayload(analyzer, dataDir, range, includeSubagents);
+    dashboardCache.set(key, { fingerprint: fp, pricingSig, builtAtMs: now, payload });
+    return payload;
+  };
+
+  const getCachedQuotaAudit = (
+    options?: {
+      range?: TimeRange;
+      includeSubagents?: boolean;
+      groupFilter?: "all" | "gemini" | "3p";
+      windowFilter?: "all" | "weekly" | "5h";
+      accountFilter?: string;
+      planFilter?: string;
+    },
+    trimIntervals = 300
+  ): QuotaPayload => {
+    const range: TimeRange = options?.range ?? "7d";
+    const includeSubagents = options?.includeSubagents ?? true;
+    const groupFilter = options?.groupFilter ?? "all";
+    const windowFilter = options?.windowFilter ?? "all";
+    const accountFilter = options?.accountFilter ?? "all";
+    const planFilter = options?.planFilter ?? "all";
+
+    const fp = analyzer.getConversationDirFingerprint();
+    const status = quotaStore.getCollectorStatus();
+    const profile = quotaStore.getProfile();
+    const slotKey = `${range}|${includeSubagents ? 1 : 0}|${groupFilter}|${windowFilter}|${accountFilter}|${planFilter}`;
+    const fullSig = `${fp}|${status.totalSnapshots}|${status.lastPollMs}|${profile.updatedAtMs}`;
+    const now = Date.now();
+    const hit = quotaPayloadCache.get(slotKey);
+    if (hit && hit.cacheKey === fullSig && now - hit.builtAtMs < 60_000) {
+      return trimIntervals > 0 ? trimQuotaPayloadForView(hit.payload, trimIntervals) : hit.payload;
+    }
+    const payload = buildQuotaAuditPayload(analyzer, quotaStore, {
+      range,
+      includeSubagents,
+      groupFilter,
+      windowFilter,
+      accountFilter,
+      planFilter,
+    });
+    quotaPayloadCache.set(slotKey, { cacheKey: fullSig, builtAtMs: now, payload });
+    return trimIntervals > 0 ? trimQuotaPayloadForView(payload, trimIntervals) : payload;
+  };
+
+  const prewarmDefaultSnapshots = () => {
+    try {
+      getCachedDashboard("7d", true);
+      getCachedQuotaAudit({ range: "7d", includeSubagents: true });
+    } catch {
+      // ignore background warm errors
+    }
+  };
+
+  const quotaCollector = new QuotaCollector(quotaStore, {
+    getLastActivityMs: () => analyzer.getLastActivityMs(),
+    getLocalLogSyncMeta: () => ({
+      capturedAtMs: Date.now(),
+      latestCallMs: analyzer.getLastActivityMs(),
+    }),
+    onSnapshotRecorded: () => {
+      quotaPayloadCache.clear();
+      prewarmDefaultSnapshots();
+    },
+  });
+  quotaCollector.start();
 
   const server = new McpServer({
     name: "agy-usage-panel",
@@ -87,8 +291,7 @@ async function main() {
       },
     },
     async () => {
-      const htmlPath = resolveAppHtmlPath();
-      const html = fs.readFileSync(htmlPath, "utf-8");
+      const html = readAppHtml();
       return {
         contents: [
           {
@@ -138,20 +341,32 @@ async function main() {
     async (args) => {
       const range: TimeRange = args?.range ?? "7d";
       const includeSubagents = args?.includeSubagents ?? true;
-      const payload = buildDashboardPayload(analyzer, dataDir, range, includeSubagents);
+      const payload = getCachedDashboard(range, includeSubagents);
+      const quotaAudit = getCachedQuotaAudit({ range, includeSubagents }, 300);
       const { kpi } = payload;
       const hitPct = (kpi.hitRate * 100).toFixed(2);
+      const latestBuckets = quotaStore.queryLatestBuckets();
+      const quotaLine =
+        latestBuckets.length > 0
+          ? `- 最新官方额度快照：${latestBuckets
+              .map((b) => `${b.bucketId} ${(b.remainingFraction * 100).toFixed(2)}%`)
+              .join(" · ")}`
+          : `- 额度审计：插件已启动自动采样，可在面板查看实时与历史走势`;
       const summary = [
         `Antigravity 用量看板已就绪（范围：${range}，含子 Agent：${includeSubagents ? "是" : "否"}）`,
         `- 唯一调用：${kpi.totalCalls.toLocaleString()} 次（会话 ${kpi.conversationCount} 个，已去重 ${kpi.deduplicatedRows} 条）`,
         `- 总输入：${formatCompactTokens(kpi.totalInput)}（命中 ${formatCompactTokens(kpi.cacheRead)} / 未命中 ${formatCompactTokens(kpi.uncachedInput)}，命中率 ${hitPct}%）`,
         `- 总输出：${formatCompactTokens(kpi.totalOutput)}`,
         `- 等效 API 费用估算：$${kpi.estimatedCost.toFixed(2)}（缓存已节省 $${kpi.cacheSavings.toFixed(2)}）`,
+        quotaLine,
       ].join("\n");
 
       return {
         content: [{ type: "text", text: summary }],
-        structuredContent: payload as unknown as Record<string, unknown>,
+        structuredContent: {
+          ...payload,
+          quotaAudit,
+        } as unknown as Record<string, unknown>,
       };
     }
   );
@@ -176,7 +391,7 @@ async function main() {
     async (args) => {
       const range: TimeRange = args?.range ?? "7d";
       const includeSubagents = args?.includeSubagents ?? true;
-      const payload = buildDashboardPayload(analyzer, dataDir, range, includeSubagents);
+      const payload = getCachedDashboard(range, includeSubagents);
       return {
         content: [{ type: "text", text: "ok" }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -265,6 +480,7 @@ async function main() {
         (args.prices as PricingMap | undefined) ?? null,
         Boolean(args.resetToDefault)
       );
+      dashboardCache.clear();
       return {
         content: [{ type: "text", text: "ok" }],
         structuredContent: {
@@ -277,10 +493,170 @@ async function main() {
     }
   );
 
+  registerAppTool(
+    server,
+    "get_quota_audit_data",
+    {
+      title: "查询额度审计报告",
+      description: "供 MCP App 前端获取额度快照、周期识别、有效容量推算、异常事件与耗尽预测。",
+      inputSchema: {
+        range: z.enum(["today", "7d", "30d", "all"]).optional(),
+        includeSubagents: z.boolean().optional(),
+        groupFilter: z.enum(["all", "gemini", "3p"]).optional(),
+        windowFilter: z.enum(["all", "weekly", "5h"]).optional(),
+        accountFilter: z.string().max(64).optional(),
+        planFilter: z.string().max(64).optional(),
+      },
+      _meta: {
+        ui: {
+          resourceUri: APP_URI,
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const payload = getCachedQuotaAudit(args, 300);
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    "refresh_quota_snapshot",
+    {
+      title: "立即采集官方额度快照",
+      description: "手动触发一次 agy usage --json 只读采集并更新最新额度审计报告。",
+      inputSchema: {
+        force: z.boolean().optional(),
+        range: z.enum(["today", "7d", "30d", "all"]).optional(),
+        includeSubagents: z.boolean().optional(),
+        groupFilter: z.enum(["all", "gemini", "3p"]).optional(),
+        windowFilter: z.enum(["all", "weekly", "5h"]).optional(),
+        accountFilter: z.string().max(64).optional(),
+        planFilter: z.string().max(64).optional(),
+      },
+      _meta: {
+        ui: {
+          resourceUri: APP_URI,
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const collectResult = await quotaCollector.collectNow({ force: args.force ?? true });
+      quotaPayloadCache.clear();
+      const payload = getCachedQuotaAudit(args, 300);
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          collectResult,
+          ...payload,
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    "update_quota_audit_profile",
+    {
+      title: "更新额度审计账户与阈值配置",
+      description: "更新当前设备标注的账户/套餐标签、疑似缩水告警阈值、对账率门槛与结算偏置。",
+      inputSchema: {
+        accountLabel: z.string().min(1).max(64).optional(),
+        planLabel: z.string().min(1).max(64).optional(),
+        shrinkAlertPct: z.number().finite().min(2).max(60).optional(),
+        closureMinPct: z.number().finite().min(50).max(99).optional(),
+        settlementLagSec: z.number().finite().min(0).max(120).optional(),
+        note: z.string().max(200).optional(),
+      },
+      _meta: {
+        ui: {
+          resourceUri: APP_URI,
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const profile = quotaStore.updateProfile(args);
+      quotaPayloadCache.clear();
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: { profile } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    "export_quota_audit",
+    {
+      title: "导出额度审计数据 (CSV/JSON)",
+      description: "导出当前筛选条件下的额度审计区间明细与报告。",
+      inputSchema: {
+        format: z.enum(["csv", "json"]),
+        range: z.enum(["today", "7d", "30d", "all"]).optional(),
+        includeSubagents: z.boolean().optional(),
+        groupFilter: z.enum(["all", "gemini", "3p"]).optional(),
+        windowFilter: z.enum(["all", "weekly", "5h"]).optional(),
+        accountFilter: z.string().max(64).optional(),
+        planFilter: z.string().max(64).optional(),
+      },
+      _meta: {
+        ui: {
+          resourceUri: APP_URI,
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const payload = getCachedQuotaAudit(args, 0);
+      const content =
+        args.format === "csv"
+          ? serializeAuditCsv(payload.report)
+          : serializeAuditJson(payload.report);
+      const ext = args.format === "csv" ? "csv" : "json";
+      const mimeType = args.format === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8";
+      const filename = `agy-quota-audit-${new Date().toISOString().slice(0, 10)}.${ext}`;
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          filename,
+          mimeType,
+          content,
+        },
+      };
+    }
+  );
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
 
+  // Non-blocking background prewarm and adaptive periodic cache refresh
+  let bgTimer: NodeJS.Timeout | null = null;
+  const scheduleBgRefresh = () => {
+    const delay = quotaCollector.computeAdaptiveIntervalMs();
+    bgTimer = setTimeout(() => {
+      prewarmDefaultSnapshots();
+      scheduleBgRefresh();
+    }, delay);
+    bgTimer.unref?.();
+  };
+  const initWarmTimer = setTimeout(() => {
+    prewarmDefaultSnapshots();
+    scheduleBgRefresh();
+  }, 60);
+  initWarmTimer.unref?.();
+
   const shutdown = () => {
+    clearTimeout(initWarmTimer);
+    if (bgTimer) clearTimeout(bgTimer);
+    quotaCollector.stop();
+    quotaStore.close();
+    analyzer.close();
     process.exit(0);
   };
   process.on("SIGTERM", shutdown);

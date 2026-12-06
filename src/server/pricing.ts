@@ -10,13 +10,23 @@ export interface ModelPrice {
 
 export type PricingMap = Record<string, ModelPrice>;
 
+export type QuotaGroupKey = "gemini" | "3p" | "other";
+
+export const AUDIT_PRICING_VERSION = "v1-2026-12";
+
 export const DEFAULT_PRICING: PricingMap = {
   "Gemini 4 Neon": { input: 2.5, cacheRead: 0.25, output: 15.0 },
   "Gemini 4 Hydrogen": { input: 1.25, cacheRead: 0.125, output: 10.0 },
   "Gemini 4 Carbon": { input: 0.5, cacheRead: 0.05, output: 3.0 },
   "Gemini 4 Argon": { input: 0.15, cacheRead: 0.015, output: 0.6 },
+  "Claude Opus 5.5": { input: 5.0, cacheRead: 0.5, output: 25.0 },
+  "Claude Sonnet 5.5": { input: 3.0, cacheRead: 0.3, output: 15.0 },
   default: { input: 1.25, cacheRead: 0.125, output: 10.0 },
 };
+
+export const AUDIT_BASELINE_PRICING: Readonly<PricingMap> = Object.freeze(
+  structuredClone(DEFAULT_PRICING)
+);
 
 export interface PricingConfigState {
   prices: PricingMap;
@@ -148,6 +158,8 @@ export function matchModelPrice(modelName: string, prices: PricingMap): ModelPri
     ["hydrogen", "Gemini 4 Hydrogen"],
     ["carbon", "Gemini 4 Carbon"],
     ["argon", "Gemini 4 Argon"],
+    ["opus", "Claude Opus 5.5"],
+    ["sonnet", "Claude Sonnet 5.5"],
   ];
 
   // Check custom keys first (excluding "default")
@@ -165,4 +177,37 @@ export function matchModelPrice(modelName: string, prices: PricingMap): ModelPri
   }
 
   return (Object.hasOwn(prices, "default") ? prices.default : undefined) ?? DEFAULT_PRICING.default;
+}
+
+export function classifyQuotaGroup(modelName: string): QuotaGroupKey {
+  const lower = modelName.toLowerCase();
+  if (
+    lower.includes("claude") ||
+    lower.includes("opus") ||
+    lower.includes("sonnet") ||
+    lower.includes("haiku") ||
+    lower.includes("gpt") ||
+    /\bo[134](?:\b|-)/.test(lower)
+  ) {
+    return "3p";
+  }
+  if (
+    lower.includes("gemini") ||
+    lower.includes("orchestrator") ||
+    lower.includes("neon") ||
+    lower.includes("hydrogen") ||
+    lower.includes("carbon") ||
+    lower.includes("argon")
+  ) {
+    return "gemini";
+  }
+  return "other";
+}
+
+export function normalizeModelFamily(modelName: string): string {
+  const trimmed = modelName.trim();
+  if (!trimmed) return "unknown";
+  return trimmed
+    .replace(/\s*\((?:high|medium|low|xhigh|max|fast|orchestrator)\)\s*$/i, "")
+    .trim();
 }
