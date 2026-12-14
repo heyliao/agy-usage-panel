@@ -9,7 +9,7 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
-import { AntigravityAnalyzer, type TimeRange } from "./analyzer.js";
+import { AntigravityAnalyzer, type FastTokenSummary, type TimeRange } from "./analyzer.js";
 import {
   AUDIT_BASELINE_PRICING,
   DEFAULT_PRICING,
@@ -24,6 +24,11 @@ import {
   serializeAuditJson,
   type AuditRunOptions,
 } from "./quota-audit-engine.js";
+import {
+  computeFastQuotaSummary,
+  type FastQuotaSummary,
+  type GroupTokenWindowStats,
+} from "./quota-pace.js";
 import { QuotaCollector } from "./quota-collector.js";
 import { QuotaStore } from "./quota-store.js";
 
@@ -51,7 +56,14 @@ function formatCompactTokens(n: number): string {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(n);
+  return String(Math.round(n));
+}
+
+function formatShanghaiShort(ms: number): string {
+  if (!ms || ms <= 86_400_000) return "待重置";
+  const d = new Date(ms + 8 * 3_600_000);
+  const p = (v: number) => (v < 10 ? `0${v}` : String(v));
+  return `${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
 }
 
 function buildDashboardPayload(
@@ -154,6 +166,10 @@ function buildQuotaAuditPayload(
 
 type QuotaPayload = ReturnType<typeof buildQuotaAuditPayload>;
 type DashboardPayload = ReturnType<typeof buildDashboardPayload>;
+export interface FastPanelPayload {
+  tokens: FastTokenSummary;
+  quota: FastQuotaSummary;
+}
 
 function trimQuotaPayloadForView(payload: QuotaPayload, maxIntervals = 300): QuotaPayload {
   if (payload.report.intervals.length <= maxIntervals && payload.recentSnapshots.length <= 30) {
@@ -184,6 +200,15 @@ async function main() {
     string,
     { cacheKey: string; builtAtMs: number; payload: QuotaPayload }
   >();
+  let fastQuotaCache: {
+    builtAtMs: number;
+    groupSig: string;
+    summary: FastQuotaSummary;
+  } | null = null;
+  const fastPanelCache = new Map<
+    string,
+    { builtAtMs: number; rollupVersion: number; quotaAtMs: number | null; payload: FastPanelPayload }
+  >();
 
   let cachedHtml: { mtimeMs: number; html: string } | null = null;
   const readAppHtml = (): string => {
@@ -193,6 +218,58 @@ async function main() {
     const html = fs.readFileSync(htmlPath, "utf-8");
     cachedHtml = { mtimeMs, html };
     return html;
+  };
+
+  const getFastQuota = (groupTokens: GroupTokenWindowStats, forceRefresh = false): FastQuotaSummary => {
+    const nowMs = Date.now();
+    const groupSig = `${groupTokens.gemini.tokens24h}|${groupTokens.gemini.tokensCycle7d}|${groupTokens["3p"].tokens24h}|${groupTokens["3p"].tokensCycle7d}`;
+    if (
+      !forceRefresh &&
+      fastQuotaCache &&
+      fastQuotaCache.groupSig === groupSig &&
+      nowMs - fastQuotaCache.builtAtMs < 30_000
+    ) {
+      return fastQuotaCache.summary;
+    }
+    const inputs = quotaStore.queryFastPaceInputs(nowMs);
+    const summary = computeFastQuotaSummary(inputs, groupTokens, nowMs);
+    fastQuotaCache = { builtAtMs: nowMs, groupSig, summary };
+    return summary;
+  };
+
+  const getFastPanelData = (
+    range: TimeRange,
+    includeSubagents: boolean,
+    options?: { forceScan?: boolean }
+  ): FastPanelPayload => {
+    const key = `${range}|${includeSubagents ? 1 : 0}`;
+    const forceScan = Boolean(options?.forceScan);
+    const nowMs = Date.now();
+    const hit = fastPanelCache.get(key);
+    if (!forceScan && hit && nowMs - hit.builtAtMs < 5_000) {
+      return hit.payload;
+    }
+
+    const tokens = analyzer.getFastTokenSummary({ range, includeSubagents, forceScan });
+    const groupTokens: GroupTokenWindowStats = {
+      gemini: {
+        tokens24h: tokens.groupTokens24h.gemini,
+        tokensCycle7d: tokens.groupTokensCycle7d.gemini,
+      },
+      "3p": {
+        tokens24h: tokens.groupTokens24h["3p"],
+        tokensCycle7d: tokens.groupTokensCycle7d["3p"],
+      },
+    };
+    const quota = getFastQuota(groupTokens, forceScan);
+    const payload: FastPanelPayload = { tokens, quota };
+    fastPanelCache.set(key, {
+      builtAtMs: nowMs,
+      rollupVersion: tokens.meta.rollupVersion,
+      quotaAtMs: quota.officialQuotaCapturedAtMs,
+      payload,
+    });
+    return payload;
   };
 
   const getCachedDashboard = (range: TimeRange, includeSubagents: boolean): DashboardPayload => {
@@ -252,8 +329,7 @@ async function main() {
 
   const prewarmDefaultSnapshots = () => {
     try {
-      getCachedDashboard("7d", true);
-      getCachedQuotaAudit({ range: "7d", includeSubagents: true });
+      getFastPanelData("7d", true);
     } catch {
       // ignore background warm errors
     }
@@ -267,6 +343,8 @@ async function main() {
     }),
     onSnapshotRecorded: () => {
       quotaPayloadCache.clear();
+      fastQuotaCache = null;
+      fastPanelCache.clear();
       prewarmDefaultSnapshots();
     },
   });
@@ -279,10 +357,10 @@ async function main() {
 
   registerAppResource(
     server,
-    "Antigravity 用量与缓存看板",
+    "Antigravity 额度与用量看板",
     APP_URI,
     {
-      description: "Antigravity 本地 Token 消耗、等效 API 费用与 Prompt Cache 诊断交互看板",
+      description: "Antigravity 额度、刷新时间、消耗速度、续航预测与 Token 消耗看板",
       mimeType: RESOURCE_MIME_TYPE,
       _meta: {
         ui: {
@@ -313,9 +391,9 @@ async function main() {
     server,
     "open_usage_dashboard",
     {
-      title: "Antigravity 用量与缓存",
+      title: "Antigravity 额度与用量",
       description:
-        "打开 Antigravity 本地 Token 消耗、等效 API 费用估算、Prompt Cache 命中率与未命中根因分析看板（纯本地只读，不产生网络请求）。",
+        "打开 Antigravity 额度、刷新时间、消耗速度、能否用到重置、每天建议消耗量与 Token 消耗看板。",
       inputSchema: {
         range: z
           .enum(["today", "7d", "30d", "all"])
@@ -332,8 +410,8 @@ async function main() {
         },
         "com.google.antigravity/ui": {
           entrypoints: [
-            { type: "aux_pane", title: "用量与缓存" },
-            { type: "global", title: "用量与缓存" },
+            { type: "aux_pane", title: "额度与用量" },
+            { type: "global", title: "额度与用量" },
           ],
         },
       },
@@ -341,32 +419,59 @@ async function main() {
     async (args) => {
       const range: TimeRange = args?.range ?? "7d";
       const includeSubagents = args?.includeSubagents ?? true;
-      const payload = getCachedDashboard(range, includeSubagents);
-      const quotaAudit = getCachedQuotaAudit({ range, includeSubagents }, 300);
-      const { kpi } = payload;
-      const hitPct = (kpi.hitRate * 100).toFixed(2);
-      const latestBuckets = quotaStore.queryLatestBuckets();
-      const quotaLine =
-        latestBuckets.length > 0
-          ? `- 最新官方额度快照：${latestBuckets
-              .map((b) => `${b.bucketId} ${(b.remainingFraction * 100).toFixed(2)}%`)
-              .join(" · ")}`
-          : `- 额度审计：插件已启动自动采样，可在面板查看实时与历史走势`;
+      const panel = getFastPanelData(range, includeSubagents);
+      const { kpi } = panel.tokens;
+      const hitPct = (kpi.hitRate * 100).toFixed(1);
+      const weeklyLines = panel.quota.buckets
+        .filter((b) => b.window === "weekly")
+        .map(
+          (b) =>
+            `- ${b.groupKey === "gemini" ? "Gemini" : "Claude/GPT"} 周额度：余 ${b.remainingPct.toFixed(1)}%（${formatShanghaiShort(b.resetTimeMs)} Asia/Shanghai 重置）｜消耗 ${b.effectiveRatePctPerDay.toFixed(1)}%/天｜建议 ≤${b.suggestedDailyPct.toFixed(1)}%/天｜${b.verdictText}`
+        );
+      const quotaSummary =
+        weeklyLines.length > 0
+          ? weeklyLines
+          : ["- 官方额度：后台自动采集中，可在面板查看最新快照"];
       const summary = [
-        `Antigravity 用量看板已就绪（范围：${range}，含子 Agent：${includeSubagents ? "是" : "否"}）`,
-        `- 唯一调用：${kpi.totalCalls.toLocaleString()} 次（会话 ${kpi.conversationCount} 个，已去重 ${kpi.deduplicatedRows} 条）`,
-        `- 总输入：${formatCompactTokens(kpi.totalInput)}（命中 ${formatCompactTokens(kpi.cacheRead)} / 未命中 ${formatCompactTokens(kpi.uncachedInput)}，命中率 ${hitPct}%）`,
-        `- 总输出：${formatCompactTokens(kpi.totalOutput)}`,
-        `- 等效 API 费用估算：$${kpi.estimatedCost.toFixed(2)}（缓存已节省 $${kpi.cacheSavings.toFixed(2)}）`,
-        quotaLine,
+        `Antigravity 额度与 Token 看板已就绪（范围：${range}，含子 Agent：${includeSubagents ? "是" : "否"}）`,
+        ...quotaSummary,
+        `- Token 消耗：总计 ${formatCompactTokens(kpi.totalTokens)}（输入 ${formatCompactTokens(kpi.totalInput)}，命中 ${hitPct}% / 输出 ${formatCompactTokens(kpi.totalOutput)} / 调用 ${kpi.totalCalls.toLocaleString()} 次）`,
       ].join("\n");
 
       return {
         content: [{ type: "text", text: summary }],
-        structuredContent: {
-          ...payload,
-          quotaAudit,
-        } as unknown as Record<string, unknown>,
+        structuredContent: panel as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    "get_panel_data",
+    {
+      title: "极速查询额度与 Token 看板数据",
+      description: "供 MCP App 前端单次拉取额度续航与 Token 统计数据。",
+      inputSchema: {
+        range: z.enum(["today", "7d", "30d", "all"]).optional(),
+        includeSubagents: z.boolean().optional(),
+        forceScan: z.boolean().optional(),
+      },
+      _meta: {
+        ui: {
+          resourceUri: APP_URI,
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const range: TimeRange = args?.range ?? "7d";
+      const includeSubagents = args?.includeSubagents ?? true;
+      const panel = getFastPanelData(range, includeSubagents, {
+        forceScan: Boolean(args?.forceScan),
+      });
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: panel as unknown as Record<string, unknown>,
       };
     }
   );
@@ -548,12 +653,16 @@ async function main() {
     async (args) => {
       const collectResult = await quotaCollector.collectNow({ force: args.force ?? true });
       quotaPayloadCache.clear();
-      const payload = getCachedQuotaAudit(args, 300);
+      fastQuotaCache = null;
+      fastPanelCache.clear();
+      const range: TimeRange = args?.range ?? "7d";
+      const includeSubagents = args?.includeSubagents ?? true;
+      const panel = getFastPanelData(range, includeSubagents, { forceScan: true });
       return {
         content: [{ type: "text", text: "ok" }],
         structuredContent: {
           collectResult,
-          ...payload,
+          panel,
         } as unknown as Record<string, unknown>,
       };
     }
@@ -648,7 +757,7 @@ async function main() {
   const initWarmTimer = setTimeout(() => {
     prewarmDefaultSnapshots();
     scheduleBgRefresh();
-  }, 60);
+  }, 20);
   initWarmTimer.unref?.();
 
   const shutdown = () => {

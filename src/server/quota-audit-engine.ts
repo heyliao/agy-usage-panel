@@ -494,7 +494,6 @@ export function solveHuberNNLS(
   const maxOuter = options?.maxOuter ?? 10;
   const maxInner = options?.maxInner ?? 350;
 
-  // Standardize columns so coordinate descent converges uniformly regardless of token vs USD scale
   const scales = new Array<number>(p);
   for (let j = 0; j < p; j += 1) {
     let ss = 0;
@@ -502,40 +501,51 @@ export function solveHuberNNLS(
     scales[j] = Math.max(1e-12, Math.sqrt(ss / n));
   }
 
-  const Xs = X.map((row) => row.map((v, j) => v / scales[j]));
-  const w = new Array<number>(p).fill(0);
-  const sw = new Array<number>(n).fill(1);
+  // Column-major standardized matrix + running residual vector for O(n*p) coordinate descent
+  const cols: Float64Array[] = new Array(p);
+  for (let j = 0; j < p; j += 1) {
+    const col = new Float64Array(n);
+    const invS = 1 / scales[j];
+    for (let i = 0; i < n; i += 1) col[i] = X[i][j] * invS;
+    cols[j] = col;
+  }
+
+  const w = new Float64Array(p);
+  const sw = new Float64Array(n).fill(1);
+  const res = Float64Array.from(y); // res[i] = y[i] - sum_k cols[k][i] * w[k]
 
   for (let outer = 0; outer < maxOuter; outer += 1) {
     for (let it = 0; it < maxInner; it += 1) {
       let maxDiff = 0;
       for (let j = 0; j < p; j += 1) {
+        const col = cols[j];
+        const wOld = w[j];
         let num = 0;
         let den = ridge;
         for (let i = 0; i < n; i += 1) {
-          const xij = Xs[i][j];
+          const xij = col[i];
           if (xij === 0) continue;
-          let predOther = 0;
-          for (let k = 0; k < p; k += 1) {
-            if (k !== j) predOther += Xs[i][k] * w[k];
-          }
-          num += sw[i] * xij * (y[i] - predOther);
-          den += sw[i] * xij * xij;
+          const swx = sw[i] * xij;
+          num += swx * (res[i] + xij * wOld);
+          den += swx * xij;
         }
         const nextW = den > 0 ? Math.max(0, num / den) : 0;
-        const diff = Math.abs(nextW - w[j]);
-        if (diff > maxDiff) maxDiff = diff;
-        w[j] = nextW;
+        const deltaW = nextW - wOld;
+        if (deltaW !== 0) {
+          const absDiff = Math.abs(deltaW);
+          if (absDiff > maxDiff) maxDiff = absDiff;
+          w[j] = nextW;
+          for (let i = 0; i < n; i += 1) {
+            const xij = col[i];
+            if (xij !== 0) res[i] -= xij * deltaW;
+          }
+        }
       }
       if (maxDiff < 1e-10) break;
     }
 
     const resAbs = new Array<number>(n);
-    for (let i = 0; i < n; i += 1) {
-      let pred = 0;
-      for (let j = 0; j < p; j += 1) pred += Xs[i][j] * w[j];
-      resAbs[i] = Math.abs(y[i] - pred);
-    }
+    for (let i = 0; i < n; i += 1) resAbs[i] = Math.abs(res[i]);
     const medAbs = median(resAbs);
     const scale = Math.max(1e-7, 1.4826 * medAbs);
     const cutoff = huberDelta * scale;
@@ -544,14 +554,9 @@ export function solveHuberNNLS(
     }
   }
 
-  const unscaled = w.map((v, j) => v / scales[j]);
-  const residuals = X.map((row, i) => {
-    let pred = 0;
-    for (let j = 0; j < p; j += 1) pred += row[j] * unscaled[j];
-    return y[i] - pred;
-  });
-
-  return { weights: unscaled, sampleWeights: sw, residuals };
+  const unscaled = Array.from(w, (v, j) => v / scales[j]);
+  const residuals = Array.from(res);
+  return { weights: unscaled, sampleWeights: Array.from(sw), residuals };
 }
 
 function mulberry32(seed: number): () => number {
@@ -593,20 +598,106 @@ function detectDataPrecision(snapshots: BucketSnapshotRow[]): "float" | "integer
   return intLike / nonZeroDrops.length >= 0.9 ? "integer_coarse" : "float";
 }
 
+interface IndexedCall {
+  call: AuditLedgerCall;
+  usd: number;
+}
+
+interface GroupCallIndex {
+  sorted: IndexedCall[];
+  longIndices: number[];
+}
+
+type CallIndex = Map<QuotaBucketGroup, GroupCallIndex>;
+
+const SHORT_CALL_MAX_DUR_SEC = 300;
+
+function buildCallIndex(calls: AuditLedgerCall[], pricing: PricingMap): CallIndex {
+  const priceCache = new Map<string, ModelPrice>();
+  const grouped = new Map<QuotaBucketGroup, IndexedCall[]>();
+
+  for (const c of calls) {
+    if (c.quotaGroup !== "gemini" && c.quotaGroup !== "3p") continue;
+    let p = priceCache.get(c.model);
+    if (!p) {
+      p = matchModelPrice(c.model, pricing);
+      priceCache.set(c.model, p);
+    }
+    const usd =
+      (c.uncached * p.input + c.cached * p.cacheRead + (c.visibleOutput + c.thinking) * p.output) /
+      1_000_000;
+    let arr = grouped.get(c.quotaGroup);
+    if (!arr) {
+      arr = [];
+      grouped.set(c.quotaGroup, arr);
+    }
+    arr.push({ call: c, usd });
+  }
+
+  const index: CallIndex = new Map();
+  for (const [grp, arr] of grouped.entries()) {
+    arr.sort((a, b) => a.call.doneTs - b.call.doneTs || a.call.ts - b.call.ts);
+    const longIndices: number[] = [];
+    for (let i = 0; i < arr.length; i += 1) {
+      if (arr[i].call.doneTs - arr[i].call.ts > SHORT_CALL_MAX_DUR_SEC) {
+        longIndices.push(i);
+      }
+    }
+    index.set(grp, { sorted: arr, longIndices });
+  }
+  return index;
+}
+
+function lowerBoundDoneTs(arr: IndexedCall[], targetExclusive: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].call.doneTs <= targetExclusive) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function upperBoundDoneTs(arr: IndexedCall[], targetInclusive: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].call.doneTs <= targetInclusive) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function lowerBoundRawMs(arr: RawSnapshotRow[], targetExclusive: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].capturedAtMs <= targetExclusive) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 function hasConsecutiveFailuresBetween(
-  rawSnapshots: RawSnapshotRow[],
+  sortedRawSnapshots: RawSnapshotRow[],
   startMs: number,
   endMs: number
 ): boolean {
   let streak = 0;
-  for (const r of rawSnapshots) {
-    if (r.capturedAtMs <= startMs || r.capturedAtMs >= endMs) continue;
+  let idx = lowerBoundRawMs(sortedRawSnapshots, startMs);
+  while (idx < sortedRawSnapshots.length) {
+    const r = sortedRawSnapshots[idx];
+    if (r.capturedAtMs >= endMs) break;
     if (r.status === "ok") {
       streak = 0;
     } else {
       streak += 1;
       if (streak >= 3) return true;
     }
+    idx += 1;
   }
   return false;
 }
@@ -840,11 +931,10 @@ function estimatePoolCapacityWithBootstrap(
 }
 
 function alignCallsToInterval(
-  calls: AuditLedgerCall[],
+  callIndex: CallIndex,
   groupKey: QuotaBucketGroup,
   winStartSec: number,
-  winEndSec: number,
-  pricing: PricingMap
+  winEndSec: number
 ): {
   matched: AuditLedgerCall[];
   straddlingCount: number;
@@ -864,50 +954,61 @@ function alignCallsToInterval(
   let baselineUsd = 0;
   const byModel = new Map<string, ModelTokenBreakdown>();
 
-  for (const c of calls) {
-    if (c.quotaGroup !== groupKey) continue;
-    const startSec = c.ts;
-    const doneSec = c.doneTs;
-    if (doneSec <= winStartSec || startSec >= winEndSec) continue;
+  const grp = callIndex.get(groupKey);
+  if (grp) {
+    const { sorted, longIndices } = grp;
+    const lo = lowerBoundDoneTs(sorted, winStartSec);
+    const hi = upperBoundDoneTs(sorted, winEndSec + SHORT_CALL_MAX_DUR_SEC);
 
-    // Straddling check: started before boundary and completed after boundary
-    if ((startSec < winStartSec && doneSec > winStartSec) || (startSec < winEndSec && doneSec > winEndSec)) {
-      straddlingCount += 1;
+    const visit = (item: IndexedCall) => {
+      const c = item.call;
+      const startSec = c.ts;
+      const doneSec = c.doneTs;
+      if (doneSec <= winStartSec || startSec >= winEndSec) return;
+
+      if ((startSec < winStartSec && doneSec > winStartSec) || (startSec < winEndSec && doneSec > winEndSec)) {
+        straddlingCount += 1;
+      }
+
+      if (doneSec > winStartSec && doneSec <= winEndSec) {
+        matched.push(c);
+        uncachedTokens += c.uncached;
+        cachedTokens += c.cached;
+        visibleOutputTokens += c.visibleOutput;
+        thinkingTokens += c.thinking;
+        baselineUsd += item.usd;
+
+        let existing = byModel.get(c.model);
+        if (!existing) {
+          existing = {
+            model: c.model,
+            modelFamily: c.modelFamily,
+            calls: 0,
+            uncached: 0,
+            cached: 0,
+            visibleOutput: 0,
+            thinking: 0,
+            baselineUsd: 0,
+          };
+          byModel.set(c.model, existing);
+        }
+        existing.calls += 1;
+        existing.uncached += c.uncached;
+        existing.cached += c.cached;
+        existing.visibleOutput += c.visibleOutput;
+        existing.thinking += c.thinking;
+        existing.baselineUsd += item.usd;
+      }
+    };
+
+    for (let i = lo; i < hi; i += 1) {
+      visit(sorted[i]);
     }
-
-    if (doneSec > winStartSec && doneSec <= winEndSec) {
-      matched.push(c);
-      uncachedTokens += c.uncached;
-      cachedTokens += c.cached;
-      visibleOutputTokens += c.visibleOutput;
-      thinkingTokens += c.thinking;
-      const usd = calcCallBaselineUsd(
-        c.model,
-        c.uncached,
-        c.cached,
-        c.visibleOutput,
-        c.thinking,
-        pricing
-      );
-      baselineUsd += usd;
-
-      const existing = byModel.get(c.model) ?? {
-        model: c.model,
-        modelFamily: c.modelFamily,
-        calls: 0,
-        uncached: 0,
-        cached: 0,
-        visibleOutput: 0,
-        thinking: 0,
-        baselineUsd: 0,
-      };
-      existing.calls += 1;
-      existing.uncached += c.uncached;
-      existing.cached += c.cached;
-      existing.visibleOutput += c.visibleOutput;
-      existing.thinking += c.thinking;
-      existing.baselineUsd += usd;
-      byModel.set(c.model, existing);
+    for (let k = 0; k < longIndices.length; k += 1) {
+      const idx = longIndices[k];
+      if (idx >= lo && idx < hi) continue;
+      if (idx < lo) continue; // doneTs <= winStartSec
+      visit(sorted[idx]);
     }
   }
 
@@ -923,14 +1024,57 @@ function alignCallsToInterval(
   };
 }
 
+function sumBaselineUsdIfNoStraddle(
+  callIndex: CallIndex,
+  groupKey: QuotaBucketGroup,
+  winStartSec: number,
+  winEndSec: number
+): { baselineUsd: number; hasStraddle: boolean } {
+  const grp = callIndex.get(groupKey);
+  if (!grp) return { baselineUsd: 0, hasStraddle: false };
+  const { sorted, longIndices } = grp;
+  const lo = lowerBoundDoneTs(sorted, winStartSec);
+  const hi = upperBoundDoneTs(sorted, winEndSec + SHORT_CALL_MAX_DUR_SEC);
+  let baselineUsd = 0;
+
+  for (let i = lo; i < hi; i += 1) {
+    const item = sorted[i];
+    const startSec = item.call.ts;
+    const doneSec = item.call.doneTs;
+    if (doneSec <= winStartSec || startSec >= winEndSec) continue;
+    if ((startSec < winStartSec && doneSec > winStartSec) || (startSec < winEndSec && doneSec > winEndSec)) {
+      return { baselineUsd: 0, hasStraddle: true };
+    }
+    if (doneSec > winStartSec && doneSec <= winEndSec) {
+      baselineUsd += item.usd;
+    }
+  }
+
+  for (let k = 0; k < longIndices.length; k += 1) {
+    const idx = longIndices[k];
+    if (idx < hi) continue;
+    const item = sorted[idx];
+    const startSec = item.call.ts;
+    const doneSec = item.call.doneTs;
+    if (doneSec <= winStartSec || startSec >= winEndSec) continue;
+    if ((startSec < winStartSec && doneSec > winStartSec) || (startSec < winEndSec && doneSec > winEndSec)) {
+      return { baselineUsd: 0, hasStraddle: true };
+    }
+    if (doneSec > winStartSec && doneSec <= winEndSec) {
+      baselineUsd += item.usd;
+    }
+  }
+
+  return { baselineUsd, hasStraddle: false };
+}
+
 function buildRawIntervalsForBucket(
   bucketRows: BucketSnapshotRow[],
-  rawSnapshots: RawSnapshotRow[],
-  ledgerCalls: AuditLedgerCall[],
+  sortedRawSnapshots: RawSnapshotRow[],
+  callIndex: CallIndex,
   profileEvents: ProfileEventRow[],
   lagSec: number,
-  precisionMode: "float" | "integer_coarse" | "unknown",
-  pricing: PricingMap
+  precisionMode: "float" | "integer_coarse" | "unknown"
 ): RawInterval[] {
   const sorted = [...bucketRows]
     .filter((r) => r.status === "ok")
@@ -953,7 +1097,7 @@ function buildRawIntervalsForBucket(
     if (profileChanged) flags.add("profile_switch");
 
     const gapMs = curr.capturedAtMs - prev.capturedAtMs;
-    if (gapMs > 4 * 3_600_000 || hasConsecutiveFailuresBetween(rawSnapshots, prev.capturedAtMs, curr.capturedAtMs)) {
+    if (gapMs > 4 * 3_600_000 || hasConsecutiveFailuresBetween(sortedRawSnapshots, prev.capturedAtMs, curr.capturedAtMs)) {
       flags.add("collection_gap");
     }
 
@@ -1005,7 +1149,7 @@ function buildRawIntervalsForBucket(
     const deltaFrac = Math.max(0, prev.remainingFraction - curr.remainingFraction);
     const winStartSec = prev.capturedAtMs / 1000 - lagSec;
     const winEndSec = curr.capturedAtMs / 1000 - lagSec;
-    const aligned = alignCallsToInterval(ledgerCalls, curr.groupKey, winStartSec, winEndSec, pricing);
+    const aligned = alignCallsToInterval(callIndex, curr.groupKey, winStartSec, winEndSec);
 
     if (aligned.straddlingCount > 0) {
       flags.add("straddling_call");
@@ -1137,8 +1281,7 @@ function isCleanInterval(iv: RawInterval): boolean {
 
 function detectLagCorrelation(
   snapshots: BucketSnapshotRow[],
-  ledgerCalls: AuditLedgerCall[],
-  pricing: PricingMap
+  callIndex: CallIndex
 ): {
   bestLagSec: number;
   correlationR: number | null;
@@ -1171,14 +1314,13 @@ function detectLagCorrelation(
         if (curr.resetTimeMs > prev.resetTimeMs + 60_000) continue;
         const drop = prev.remainingFraction - curr.remainingFraction;
         if (drop <= 1e-6 || curr.capturedAtMs - prev.capturedAtMs > 4 * 3_600_000) continue;
-        const aligned = alignCallsToInterval(
-          ledgerCalls,
+        const aligned = sumBaselineUsdIfNoStraddle(
+          callIndex,
           curr.groupKey,
           prev.capturedAtMs / 1000 - lagSec,
-          curr.capturedAtMs / 1000 - lagSec,
-          pricing
+          curr.capturedAtMs / 1000 - lagSec
         );
-        if (aligned.straddlingCount > 0) continue;
+        if (aligned.hasStraddle) continue;
         xs.push(aligned.baselineUsd);
         ys.push(drop);
       }
@@ -1212,7 +1354,7 @@ function formatSecZh(sec: number): string {
 
 function analyzeTimeOffset(
   snapshots: BucketSnapshotRow[],
-  ledgerCalls: AuditLedgerCall[],
+  callIndex: CallIndex,
   lagAnalysis: {
     bestLagSec: number;
     correlationR: number | null;
@@ -1228,19 +1370,6 @@ function analyzeTimeOffset(
     bySeries.set(key, arr);
   }
 
-  const callsByGroup = new Map<QuotaBucketGroup, AuditLedgerCall[]>([
-    ["gemini", []],
-    ["3p", []],
-  ]);
-  for (const c of ledgerCalls) {
-    if (c.quotaGroup === "gemini" || c.quotaGroup === "3p") {
-      callsByGroup.get(c.quotaGroup)?.push(c);
-    }
-  }
-  for (const list of callsByGroup.values()) {
-    list.sort((a, b) => a.doneTs - b.doneTs);
-  }
-
   const observedOffsetsSec: number[] = [];
   let delayedEpisodeCount = 0;
 
@@ -1254,26 +1383,25 @@ function analyzeTimeOffset(
       const drop = prev.remainingFraction - curr.remainingFraction;
       if (drop <= 1e-5) continue;
 
-      const groupCalls = callsByGroup.get(curr.groupKey) ?? [];
-      const inInterval = groupCalls.filter(
-        (c) => c.doneTs * 1000 > prev.capturedAtMs && c.doneTs * 1000 <= curr.capturedAtMs
-      );
+      const groupCalls = callIndex.get(curr.groupKey)?.sorted ?? [];
+      const prevSec = prev.capturedAtMs / 1000;
+      const currSec = curr.capturedAtMs / 1000;
+      const lo = lowerBoundDoneTs(groupCalls, prevSec);
+      const hi = upperBoundDoneTs(groupCalls, currSec);
 
-      if (inInterval.length > 0) {
-        const latestInMs = inInterval[inInterval.length - 1].doneTs * 1000;
+      if (hi > lo) {
+        const latestInMs = groupCalls[hi - 1].call.doneTs * 1000;
         observedOffsetsSec.push(Math.max(0, (curr.capturedAtMs - latestInMs) / 1000));
       } else {
         // Delayed settlement episode: drop observed without calls finishing inside (prev, curr]
-        const prior = groupCalls.filter(
-          (c) =>
-            c.doneTs * 1000 <= prev.capturedAtMs &&
-            c.doneTs * 1000 >= prev.capturedAtMs - 30 * 60_000
-        );
-        if (prior.length > 0) {
-          const latestPriorMs = prior[prior.length - 1].doneTs * 1000;
-          const midSnapMs = (prev.capturedAtMs + curr.capturedAtMs) / 2;
-          observedOffsetsSec.push(Math.max(0, (midSnapMs - latestPriorMs) / 1000));
-          delayedEpisodeCount += 1;
+        const priorIdx = upperBoundDoneTs(groupCalls, prevSec) - 1;
+        if (priorIdx >= 0) {
+          const latestPriorMs = groupCalls[priorIdx].call.doneTs * 1000;
+          if (latestPriorMs >= prev.capturedAtMs - 30 * 60_000) {
+            const midSnapMs = (prev.capturedAtMs + curr.capturedAtMs) / 2;
+            observedOffsetsSec.push(Math.max(0, (midSnapMs - latestPriorMs) / 1000));
+            delayedEpisodeCount += 1;
+          }
         }
       }
     }
@@ -1314,24 +1442,12 @@ function analyzeTimeOffset(
 function analyzePostStopDelayedDeductions(
   snapshots: BucketSnapshotRow[],
   ledgerCalls: AuditLedgerCall[],
+  callIndex: CallIndex,
   nowMs: number
 ): PostStopObservation {
   const okSnaps = snapshots
     .filter((s) => s.status === "ok")
     .sort((a, b) => a.capturedAtMs - b.capturedAtMs || a.snapshotId - b.snapshotId);
-
-  const callsByGroup = new Map<QuotaBucketGroup, AuditLedgerCall[]>([
-    ["gemini", []],
-    ["3p", []],
-  ]);
-  for (const c of ledgerCalls) {
-    if (c.quotaGroup === "gemini" || c.quotaGroup === "3p") {
-      callsByGroup.get(c.quotaGroup)?.push(c);
-    }
-  }
-  for (const list of callsByGroup.values()) {
-    list.sort((a, b) => a.doneTs - b.doneTs);
-  }
 
   let lastLocalCallMs: number | null = null;
   for (const c of ledgerCalls) {
@@ -1380,18 +1496,37 @@ function analyzePostStopDelayedDeductions(
       const drop = prev.remainingFraction - curr.remainingFraction;
       if (drop <= 1e-5) continue;
 
-      const groupCalls = callsByGroup.get(curr.groupKey) ?? [];
-      const anyDuringInterval = groupCalls.some(
-        (c) =>
-          (c.doneTs * 1000 > prev.capturedAtMs && c.doneTs * 1000 <= curr.capturedAtMs) ||
-          (c.ts * 1000 <= curr.capturedAtMs && c.doneTs * 1000 > prev.capturedAtMs)
-      );
+      const grp = callIndex.get(curr.groupKey);
+      const groupCalls = grp?.sorted ?? [];
+      const prevSec = prev.capturedAtMs / 1000;
+      const currSec = curr.capturedAtMs / 1000;
+      const lo = lowerBoundDoneTs(groupCalls, prevSec);
+      const hi = upperBoundDoneTs(groupCalls, currSec + SHORT_CALL_MAX_DUR_SEC);
+      let anyDuringInterval = false;
+      for (let idx = lo; idx < hi; idx += 1) {
+        const c = groupCalls[idx].call;
+        if ((c.doneTs > prevSec && c.doneTs <= currSec) || (c.ts <= currSec && c.doneTs > prevSec)) {
+          anyDuringInterval = true;
+          break;
+        }
+      }
+      if (!anyDuringInterval && grp) {
+        for (const lIdx of grp.longIndices) {
+          if (lIdx < lo) continue;
+          const c = groupCalls[lIdx].call;
+          if (c.ts <= currSec && c.doneTs > prevSec) {
+            anyDuringInterval = true;
+            break;
+          }
+        }
+      }
       if (anyDuringInterval) continue;
 
       // Most recent call strictly finished BEFORE prev.capturedAtMs
       let priorCallDoneMs: number | null = null;
-      for (let k = groupCalls.length - 1; k >= 0; k -= 1) {
-        const doneMs = groupCalls[k].doneTs * 1000;
+      const beforeIdx = lowerBoundDoneTs(groupCalls, prevSec - 1e-6) - 1;
+      for (let k = beforeIdx; k >= 0; k -= 1) {
+        const doneMs = groupCalls[k].call.doneTs * 1000;
         if (doneMs < prev.capturedAtMs) {
           priorCallDoneMs = doneMs;
           break;
@@ -1455,12 +1590,11 @@ function computeRollingCapacities(params: {
   allRawIntervals: RawInterval[];
   cycleLastChunks: Map<string, RawInterval[]>;
   snapshots: BucketSnapshotRow[];
-  ledgerCalls: AuditLedgerCall[];
+  callIndex: CallIndex;
   lagSec: number;
   profile: AuditProfile;
-  pricing: PricingMap;
 }): RollingCapacityWindow[] {
-  const { allRawIntervals, cycleLastChunks, snapshots, ledgerCalls, lagSec, profile, pricing } = params;
+  const { allRawIntervals, cycleLastChunks, snapshots, callIndex, lagSec, profile } = params;
   const weeklyBucketIds = ["gemini-weekly", "3p-weekly"].filter((id) =>
     snapshots.some((s) => s.status === "ok" && s.bucketId === id)
   );
@@ -1560,11 +1694,10 @@ function computeRollingCapacities(params: {
       const meetsMinDropThreshold = netDropFrac >= MIN_CONCLUSIVE_NET_DROP_FRAC;
 
       const aligned = alignCallsToInterval(
-        ledgerCalls,
+        callIndex,
         groupKey,
         startMs / 1000 - lagSec,
-        endMs / 1000 - lagSec,
-        pricing
+        endMs / 1000 - lagSec
       );
       const localCalls = aligned.matched.length;
       const localTotalTokens =
@@ -2056,10 +2189,17 @@ export function runQuotaAudit(
     return true;
   });
 
+  const sortedRawSnapshots = [...rawSnapshots].sort((a, b) => a.capturedAtMs - b.capturedAtMs);
+  const callIndex = buildCallIndex(ledgerCalls, pricing);
   const precisionMode = detectDataPrecision(filteredSnaps);
-  const lagAnalysis = detectLagCorrelation(filteredSnaps, ledgerCalls, pricing);
-  const timeOffsetAnalysis = analyzeTimeOffset(filteredSnaps, ledgerCalls, lagAnalysis);
-  const postStopObservation = analyzePostStopDelayedDeductions(filteredSnaps, ledgerCalls, nowMs);
+  const lagAnalysis = detectLagCorrelation(filteredSnaps, callIndex);
+  const timeOffsetAnalysis = analyzeTimeOffset(filteredSnaps, callIndex, lagAnalysis);
+  const postStopObservation = analyzePostStopDelayedDeductions(
+    filteredSnaps,
+    ledgerCalls,
+    callIndex,
+    nowMs
+  );
   const lagSec = profile.settlementLagSec;
 
   const okAllSorted = filteredSnaps
@@ -2126,12 +2266,11 @@ export function runQuotaAudit(
   for (const seriesRows of seriesMap.values()) {
     const rawIvs = buildRawIntervalsForBucket(
       seriesRows,
-      rawSnapshots,
-      ledgerCalls,
+      sortedRawSnapshots,
+      callIndex,
       profileEvents,
       lagSec,
-      precisionMode,
-      pricing
+      precisionMode
     );
     for (const iv of rawIvs) {
       allRawIntervals.push(iv);
@@ -2892,10 +3031,9 @@ export function runQuotaAudit(
     allRawIntervals,
     cycleLastChunks,
     snapshots: filteredSnaps,
-    ledgerCalls,
+    callIndex,
     lagSec,
     profile,
-    pricing,
   });
 
   // Sort intervals newest-first for UI inspection

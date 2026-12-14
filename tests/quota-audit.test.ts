@@ -14,7 +14,8 @@ import {
   serializeAuditJson,
   solveHuberNNLS,
 } from "../src/server/quota-audit-engine.js";
-import { computeBackoffMs, parseAgyUsageJson, QuotaCollector } from "../src/server/quota-collector.js";
+import { computeFastQuotaSummary } from "../src/server/quota-pace.js";
+import { QuotaCollector, computeBackoffMs, parseAgyUsageJson } from "../src/server/quota-collector.js";
 import {
   QuotaStore,
   sanitizeText,
@@ -1267,4 +1268,238 @@ test("Post-stop delayed deduction is detected when 1m snapshots continue after c
   assert.equal(report.postStopObservation.events[0].delayAfterStopSec, 180);
   assert.ok(Math.abs(report.postStopObservation.totalDelayedDropPct - 1.2) < 0.01);
   assert.ok(report.events.some((e) => e.kind === "post_stop_delayed_deduction"));
+});
+
+test("computeFastQuotaSummary computes burn rate, runway, suggested daily %, token conversion, reset isolation, and idle 5h sentinel", () => {
+  const nowMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+  const hourMs = 3_600_000;
+  const resetWeeklyMs = nowMs + 4 * 24 * hourMs; // 4 days left in 7d cycle
+
+  // Simulate a reset 28h ago, then steady drop over last 24h:
+  // Before reset: 20% -> after reset: 100% -> 24h ago: 92% -> now: 60% (drop 32% in 24h => 32%/day, while remaining 60% / 4d = 15%/day => will_deplete!)
+  const geminiWeeklyPoints = [
+    { capturedAtMs: nowMs - 30 * hourMs, remainingFraction: 0.2, resetTimeMs: nowMs - 28 * hourMs },
+    { capturedAtMs: nowMs - 27 * hourMs, remainingFraction: 1.0, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 24 * hourMs, remainingFraction: 0.92, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 20 * hourMs, remainingFraction: 0.92 - (0.32 * 4) / 24, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 16 * hourMs, remainingFraction: 0.92 - (0.32 * 8) / 24, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 12 * hourMs, remainingFraction: 0.76, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 8 * hourMs, remainingFraction: 0.92 - (0.32 * 16) / 24, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 4 * hourMs, remainingFraction: 0.92 - (0.32 * 20) / 24, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs, remainingFraction: 0.6, resetTimeMs: resetWeeklyMs },
+  ];
+
+  // 3p-weekly: 88% remaining, 4 days left (suggested 22%/day), dropped 4% in last 24h => safe!
+  const pWeeklyPoints = [
+    { capturedAtMs: nowMs - 24 * hourMs, remainingFraction: 0.92, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 18 * hourMs, remainingFraction: 0.91, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 12 * hourMs, remainingFraction: 0.90, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 6 * hourMs, remainingFraction: 0.89, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs, remainingFraction: 0.88, resetTimeMs: resetWeeklyMs },
+  ];
+
+  const summary = computeFastQuotaSummary(
+    {
+      latestCapturedAtMs: nowMs,
+      officialQuotaCapturedAtMs: nowMs,
+      lastLatencyMs: 3200,
+      lastError: "",
+      consecutiveFailures: 0,
+      buckets: [
+        {
+          bucketId: "gemini-weekly",
+          groupKey: "gemini",
+          groupName: "Gemini Models",
+          window: "weekly",
+          remainingFraction: 0.6,
+          resetTimeMs: resetWeeklyMs,
+          resetTimeIso: new Date(resetWeeklyMs).toISOString(),
+          capturedAtMs: nowMs,
+          points: geminiWeeklyPoints,
+        },
+        {
+          bucketId: "3p-weekly",
+          groupKey: "3p",
+          groupName: "Claude and GPT",
+          window: "weekly",
+          remainingFraction: 0.88,
+          resetTimeMs: resetWeeklyMs,
+          resetTimeIso: new Date(resetWeeklyMs).toISOString(),
+          capturedAtMs: nowMs,
+          points: pWeeklyPoints,
+        },
+        {
+          bucketId: "3p-5h",
+          groupKey: "3p",
+          groupName: "Claude and GPT",
+          window: "5h",
+          remainingFraction: 1,
+          resetTimeMs: 0,
+          resetTimeIso: "1970-01-01T00:00:00Z",
+          capturedAtMs: nowMs,
+          points: [{ capturedAtMs: nowMs, remainingFraction: 1, resetTimeMs: 0 }],
+        },
+      ],
+    },
+    {
+      gemini: { tokens24h: 32_000_000, tokensCycle7d: 40_000_000 },
+      "3p": { tokens24h: 4_000_000, tokensCycle7d: 12_000_000 },
+    },
+    nowMs
+  );
+
+  const gCard = summary.buckets.find((b) => b.bucketId === "gemini-weekly")!;
+  assert.equal(gCard.runwayStatus, "will_deplete");
+  assert.equal(gCard.willLastUntilReset, false);
+  assert.ok(Math.abs(gCard.effectiveRatePctPerDay - 32) < 0.2);
+  assert.ok(Math.abs(gCard.suggestedDailyPct - 15) < 0.1);
+  assert.ok(gCard.estimatedTokensPer1Pct !== null && Math.abs(gCard.estimatedTokensPer1Pct - 1_000_000) < 10_000);
+  assert.ok(gCard.suggestedDailyTokens !== null && Math.abs(gCard.suggestedDailyTokens - 15_000_000) < 200_000);
+
+  const pCard = summary.buckets.find((b) => b.bucketId === "3p-weekly")!;
+  assert.equal(pCard.runwayStatus, "safe");
+  assert.equal(pCard.willLastUntilReset, true);
+  assert.ok(Math.abs(pCard.effectiveRatePctPerDay - 4) < 0.1);
+  assert.ok(Math.abs(pCard.suggestedDailyPct - 22) < 0.1);
+
+  const p5h = summary.buckets.find((b) => b.bucketId === "3p-5h")!;
+  assert.equal(p5h.isIdle5hSentinel, true);
+  assert.equal(p5h.runwayStatus, "idle");
+});
+
+test("AntigravityAnalyzer.getFastTokenSummary matches getDashboardData 100%, persists rollup across restarts, and updates incrementally on DB edit/delete", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agy-rollup-test-"));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-rollup-data-"));
+  const convDir = path.join(tmpHome, "conversations");
+  fs.mkdirSync(convDir, { recursive: true });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const writeConvDb = (cid: string, callsSpec: Array<{ respId: string; ts: number; model: string; uncached: number; cached: number; out: number; think: number }>) => {
+    const db = new DatabaseSync(path.join(convDir, `${cid}.db`));
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+      CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      DELETE FROM steps;
+      DELETE FROM gen_metadata;
+    `);
+    callsSpec.forEach((spec, idx) => {
+      const stepMeta = concatBytes([
+        pbFieldBytes(1, pbTimestampMsg(spec.ts)),
+        pbFieldBytes(7, pbTimestampMsg(spec.ts + 5)),
+        pbFieldBytes(9, pbFieldStr(7, `bot-${cid}-${idx}`)),
+      ]);
+      db.prepare("INSERT INTO steps VALUES (?, 15, 3, ?)").run(idx, stepMeta);
+
+      const m4 = concatBytes([
+        pbFieldVarint(2, spec.uncached),
+        pbFieldVarint(3, spec.out),
+        pbFieldVarint(5, spec.cached),
+        pbFieldStr(7, `bot-${cid}-${idx}`),
+        pbFieldVarint(9, spec.think),
+        pbFieldStr(11, spec.respId),
+      ]);
+      const kv = concatBytes([pbFieldStr(1, "last_step_index"), pbFieldStr(2, String(idx))]);
+      const m1 = concatBytes([pbFieldStr(21, spec.model), pbFieldBytes(20, kv), pbFieldBytes(4, m4)]);
+      db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(idx, pbFieldBytes(1, m1));
+    });
+    db.close();
+  };
+
+  // conv-1: original conversation (earlier)
+  writeConvDb("conv-1", [
+    { respId: "r-1", ts: nowSec - 3600, model: "Gemini 4 Neon (High)", uncached: 10_000, cached: 40_000, out: 2_000, think: 500 },
+    { respId: "r-2", ts: nowSec - 1800, model: "Claude Opus 5.5 (High)", uncached: 5_000, cached: 20_000, out: 1_500, think: 300 },
+  ]);
+  // conv-2: clone containing duplicate r-1 + new r-3
+  writeConvDb("conv-2", [
+    { respId: "r-1", ts: nowSec - 3600, model: "Gemini 4 Neon (High)", uncached: 10_000, cached: 40_000, out: 2_000, think: 500 },
+    { respId: "r-3", ts: nowSec - 600, model: "Gemini 4 Neon (High)", uncached: 8_000, cached: 50_000, out: 1_000, think: 200 },
+  ]);
+
+  const cacheDbPath = path.join(tmpData, "parse_cache.db");
+
+  try {
+    const a1 = new AntigravityAnalyzer({ antigravityHome: tmpHome, cacheDbPath });
+    const fast1 = a1.getFastTokenSummary({ range: "all", includeSubagents: true });
+    const dash1 = a1.getDashboardData({ range: "all", includeSubagents: true }, AUDIT_BASELINE_PRICING);
+
+    assert.equal(fast1.kpi.totalCalls, dash1.kpi.totalCalls);
+    assert.equal(fast1.kpi.totalInput, dash1.kpi.totalInput);
+    assert.equal(fast1.kpi.cacheRead, dash1.kpi.cacheRead);
+    assert.equal(fast1.kpi.uncachedInput, dash1.kpi.uncachedInput);
+    assert.equal(fast1.kpi.totalOutput, dash1.kpi.totalOutput);
+    assert.equal(fast1.kpi.totalThinking, dash1.kpi.totalThinking);
+    assert.equal(fast1.kpi.deduplicatedRows, 1);
+    assert.equal(fast1.kpi.totalCalls, 3);
+    assert.ok(fast1.groupTokens24h.gemini > 0);
+    assert.ok(fast1.groupTokens24h["3p"] > 0);
+    a1.close();
+
+    // Restart fresh instance: loads directly from conv_rollup_index
+    const a2 = new AntigravityAnalyzer({ antigravityHome: tmpHome, cacheDbPath });
+    const fast2 = a2.getFastTokenSummary({ range: "today", includeSubagents: true });
+    assert.equal(fast2.kpi.totalCalls, 3);
+    assert.equal(fast2.kpi.totalInput, dash1.kpi.totalInput);
+
+    // Mutate conv-2 with an extra call -> incremental update should detect without full rebuild
+    writeConvDb("conv-2", [
+      { respId: "r-1", ts: nowSec - 3600, model: "Gemini 4 Neon (High)", uncached: 10_000, cached: 40_000, out: 2_000, think: 500 },
+      { respId: "r-3", ts: nowSec - 600, model: "Gemini 4 Neon (High)", uncached: 8_000, cached: 50_000, out: 1_000, think: 200 },
+      { respId: "r-4", ts: nowSec - 120, model: "Gemini 4 Neon (High)", uncached: 4_000, cached: 60_000, out: 1_200, think: 300 },
+    ]);
+    const fast3 = a2.getFastTokenSummary({ range: "all", includeSubagents: true });
+    assert.equal(fast3.kpi.totalCalls, 4);
+    assert.equal(fast3.kpi.totalInput, dash1.kpi.totalInput + 64_000);
+
+    // Delete conv-2 -> automatic rebuild removes conv-2's calls
+    fs.unlinkSync(path.join(convDir, "conv-2.db"));
+    const fast4 = a2.getFastTokenSummary({ range: "all", includeSubagents: true });
+    assert.equal(fast4.kpi.totalCalls, 2);
+    assert.equal(fast4.kpi.deduplicatedRows, 0);
+    a2.close();
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test("QuotaStore.queryFastPaceInputs + computeFastQuotaSummary handles 5,000 snapshots in under 50ms", () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fastpace-bench-"));
+  try {
+    const store = new QuotaStore(tmpData, { deviceHash: "bench" });
+    const baseMs = Date.UTC(2026, 11, 7, 0, 0, 0);
+    const resetMs = baseMs + 7 * 86_400_000;
+    const db = new DatabaseSync(store.dbPath);
+    db.exec("BEGIN IMMEDIATE");
+    const insRaw = db.prepare(
+      `INSERT INTO raw_snapshots (captured_at_ms, quota_captured_at_ms, local_log_captured_at_ms, local_log_latest_call_ms, latency_ms, status, error_code, device_hash, account_label, plan_label, raw_json)
+       VALUES (?, ?, ?, ?, 1000, 'ok', '', 'bench', 'acct', 'pro', '{}')`
+    );
+    const insBkt = db.prepare(
+      `INSERT INTO quota_buckets (snapshot_id, captured_at_ms, group_key, group_name, bucket_id, window, remaining_fraction, reset_time_ms, reset_time_iso, models_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')`
+    );
+    for (let i = 0; i < 2500; i += 1) {
+      const ts = baseMs + i * 60_000;
+      const r = insRaw.run(ts, ts, ts, ts);
+      const sid = Number(r.lastInsertRowid);
+      insBkt.run(sid, ts, "gemini", "Gemini", "gemini-weekly", "weekly", Math.max(0.1, 1 - i * 0.0002), resetMs, "2026-12-14T00:00:00Z");
+      insBkt.run(sid, ts, "3p", "Claude/GPT", "3p-weekly", "weekly", Math.max(0.2, 1 - i * 0.0001), resetMs, "2026-12-14T00:00:00Z");
+    }
+    db.exec("COMMIT");
+    db.close();
+
+    const nowMs = baseMs + 2500 * 60_000;
+    const t0 = performance.now();
+    const inputs = store.queryFastPaceInputs(nowMs);
+    const summary = computeFastQuotaSummary(inputs, undefined, nowMs);
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(summary.buckets.length, 2);
+    assert.ok(elapsedMs < 50, `Expected < 50ms, got ${elapsedMs.toFixed(2)}ms`);
+    store.close();
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
 });

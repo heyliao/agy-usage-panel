@@ -7,19 +7,20 @@ import {
 import {
   escapeHtml,
   formatTokens,
-  formatUsd,
   hideTooltip,
   renderDailyTokensBarChart,
+  showTooltip,
 } from "./charts.js";
 
 type RangeKey = "today" | "7d" | "30d" | "all";
+type RunwayStatus = "safe" | "tight" | "will_deplete" | "idle" | "insufficient";
 
-interface DashboardData {
+interface TokenSummary {
   meta: {
     range: RangeKey;
     includeSubagents: boolean;
     generatedAt: string;
-    localLogCapturedAtMs?: number;
+    localLogCapturedAtMs: number;
     timezone: string;
   };
   kpi: {
@@ -30,8 +31,11 @@ interface DashboardData {
     uncachedInput: number;
     hitRate: number;
     totalOutput: number;
-    estimatedCost: number;
-    cacheSavings: number;
+    visibleOutput: number;
+    totalThinking: number;
+    totalTokens: number;
+    avgDailyTokens: number;
+    activeDays: number;
   };
   dailySeries: Array<{
     date: string;
@@ -39,83 +43,68 @@ interface DashboardData {
     cacheRead: number;
     uncachedInput: number;
     totalInput: number;
-    hitRate: number;
     output: number;
-    cost: number;
-    savings: number;
+    thinking: number;
+    totalTokens: number;
+    hitRate: number;
   }>;
   models: Array<{
     model: string;
+    quotaGroup: "gemini" | "3p" | "other";
     calls: number;
     totalInput: number;
+    cacheRead: number;
+    uncachedInput: number;
+    output: number;
+    thinking: number;
+    totalTokens: number;
     hitRate: number;
-    cost: number;
   }>;
-  pricing: {
-    isCustom: boolean;
-  };
 }
 
-interface QuotaLiveBucket {
-  bucketId: string;
-  remainingFraction: number;
-  resetTimeMs: number;
-  isIdle5hSentinel: boolean;
-}
-
-interface RollingCapacityWindow {
+interface BucketPaceCard {
   bucketId: string;
   groupKey: "gemini" | "3p";
-  windowKey: "15m" | "1h" | "6h" | "24h";
-  windowMinutes: number;
-  netDropPct: number;
-  meetsMinDropThreshold: boolean;
-  estimatedFullPoolUsd: number | null;
-  usdPer1Pct: number | null;
-  conclusionStatus: "conclusive" | "insufficient_net_drop" | "incomplete_logs" | "no_data";
-  reason: string;
+  groupName: string;
+  window: "weekly" | "5h";
+  remainingFraction: number;
+  remainingPct: number;
+  usedPct: number;
+  resetTimeMs: number;
+  resetTimeIso: string;
+  isIdle5hSentinel: boolean;
+  capturedAtMs: number;
+  remainingHoursBeforeReset: number;
+  remainingDaysBeforeReset: number;
+  effectiveRatePctPerHour: number;
+  effectiveRatePctPerDay: number;
+  rateSource: "24h" | "2h" | "cycle" | "none";
+  suggestedHourlyPct: number;
+  suggestedDailyPct: number;
+  paceRatio: number | null;
+  estimatedTokensPer1Pct: number | null;
+  suggestedDailyTokens: number | null;
+  runwayStatus: RunwayStatus;
+  willLastUntilReset: boolean | null;
+  estimatedDepleteInHours: number | null;
+  estimatedDepleteAtMs: number | null;
+  projectedRemainingAtResetPct: number | null;
+  shortfallHours: number | null;
+  verdictText: string;
 }
 
-interface TimeOffsetAnalysis {
-  bestCorrelationLagSec: number;
-  bestCorrelationR: number | null;
-  medianObservedOffsetSec: number | null;
-  delayedEpisodeCount: number;
-  sampleCount: number;
-  summary: string;
+interface FastQuotaSummary {
+  officialQuotaCapturedAtMs: number | null;
+  latestCapturedAtMs: number | null;
+  lastLatencyMs: number;
+  lastError: string;
+  consecutiveFailures: number;
+  buckets: BucketPaceCard[];
 }
 
-interface PostStopObservation {
-  isCurrentlyIdle: boolean;
-  lastLocalCallMs: number | null;
-  idleDurationSec: number;
-  snapshotsAfterLastCall: number;
-  delayedDeductionDetected: boolean;
-  totalDelayedDropPct: number;
-  maxDelayAfterStopSec: number | null;
-  summary: string;
-}
-
-interface QuotaPayload {
-  collectorStatus: {
-    lastSuccessMs: number;
-  };
-  report: {
-    meta?: {
-      nowMs?: number;
-      timestamps?: {
-        officialQuotaCapturedAtMs: number | null;
-        localLogCapturedAtMs: number;
-        localLogLatestCallMs: number | null;
-        snapshotLocalLogCapturedAtMs: number | null;
-        captureTimeGapMs: number | null;
-      };
-    };
-    liveStatus: QuotaLiveBucket[];
-    rollingCapacities?: RollingCapacityWindow[];
-    timeOffsetAnalysis?: TimeOffsetAnalysis;
-    postStopObservation?: PostStopObservation;
-  };
+interface FastPanelPayload {
+  tokens: TokenSummary;
+  quota: FastQuotaSummary;
 }
 
 const WEEKLY_WINDOW_MS = 7 * 24 * 3_600_000;
@@ -132,20 +121,17 @@ const MODEL_COLORS = [
 const state = {
   range: "7d" as RangeKey,
   includeSubagents: true,
-  telemetryBucket: "gemini-weekly",
-  dashboard: null as DashboardData | null,
-  quota: null as QuotaPayload | null,
+  panel: null as FastPanelPayload | null,
   loading: false,
-  quotaLoading: false,
   quotaCollecting: false,
   error: "",
   quotaError: "",
   quotaNotice: "",
 };
 
-let dashboardReqSeq = 0;
+let panelReqSeq = 0;
 
-const app = new App({ name: "Antigravity 用量与额度", version: "0.1.0" }, {});
+const app = new App({ name: "Antigravity 额度与用量", version: "0.1.0" }, {});
 
 function syncHostTheme(): void {
   const ctx = app.getHostContext();
@@ -167,7 +153,19 @@ function formatShanghaiShort(ms: number): string {
   return `${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
-function formatCountdown(resetTimeMs: number, nowMs: number): string {
+function formatShanghaiFullTime(ms: number): string {
+  if (!ms || ms <= 86_400_000) return "-";
+  const d = new Date(ms + 8 * 3_600_000);
+  return `${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+
+function formatShanghaiClock(ms: number): string {
+  if (!ms || ms <= 86_400_000) return "--:--";
+  const d = new Date(ms + 8 * 3_600_000);
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+
+function formatCountdownShort(resetTimeMs: number, nowMs: number): string {
   if (!resetTimeMs || resetTimeMs <= 86_400_000) return "待重置";
   const diff = resetTimeMs - nowMs;
   if (diff <= 60_000) return "即将重置";
@@ -175,9 +173,18 @@ function formatCountdown(resetTimeMs: number, nowMs: number): string {
   const days = Math.floor(totalMins / (24 * 60));
   const hours = Math.floor((totalMins % (24 * 60)) / 60);
   const mins = totalMins % 60;
-  if (days > 0) return `${days}天 ${hours}小时后重置`;
-  if (hours > 0) return `${hours}小时 ${mins}分后重置`;
-  return `${mins}分钟后重置`;
+  if (days > 0) return `${days}天 ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
+}
+
+function formatHoursShort(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return "0h";
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))}m`;
+  if (hours < 24) return `${hours.toFixed(1)}h`;
+  const days = Math.floor(hours / 24);
+  const remH = Math.round(hours % 24);
+  return remH > 0 ? `${days}天${remH}h` : `${days}天`;
 }
 
 function computePacePct(resetTimeMs: number, nowMs: number, windowMs: number): number | null {
@@ -193,103 +200,211 @@ function healthClass(pct: number): string {
   return "";
 }
 
+function fillColorClass(b: BucketPaceCard): string {
+  if (b.remainingPct < 15 || b.runwayStatus === "will_deplete") return "danger";
+  if (b.remainingPct < 35 || b.runwayStatus === "tight") return "warn";
+  if (b.runwayStatus === "safe") return "";
+  return "neutral";
+}
+
+function runwaySummaryParts(b: BucketPaceCard): { label: string; detail: string } {
+  if (b.runwayStatus === "safe") {
+    const rem = b.projectedRemainingAtResetPct ?? b.remainingPct;
+    return { label: "可用至重置", detail: `余 ~${Math.round(rem)}%` };
+  }
+  if (b.runwayStatus === "tight") {
+    const rem = b.projectedRemainingAtResetPct ?? 0;
+    return { label: "余量偏紧", detail: `余 ~${Math.round(rem)}%` };
+  }
+  if (b.runwayStatus === "will_deplete") {
+    const sf = b.shortfallHours ?? 0;
+    const atStr = b.estimatedDepleteAtMs ? formatShanghaiShort(b.estimatedDepleteAtMs) : "";
+    return {
+      label: sf > 0 ? `提前 ${formatHoursShort(sf)} 耗尽` : "预计提前耗尽",
+      detail: atStr,
+    };
+  }
+  if (b.runwayStatus === "idle") {
+    return { label: "满额待用", detail: "" };
+  }
+  return { label: "监测中", detail: "" };
+}
+
+function rateSourceLabel(src: BucketPaceCard["rateSource"]): string {
+  if (src === "24h") return "近24h";
+  if (src === "2h") return "近2h";
+  if (src === "cycle") return "本周期均值";
+  return "暂无样本";
+}
+
 function renderProviderPanel(params: {
   providerClass: "provider-gemini" | "provider-3p";
   providerName: string;
-  weekly: QuotaLiveBucket | undefined;
-  fiveHour: QuotaLiveBucket | undefined;
+  weekly: BucketPaceCard | undefined;
+  fiveHour: BucketPaceCard | undefined;
   nowMs: number;
 }): string {
   const { providerClass, providerName, weekly, fiveHour, nowMs } = params;
 
-  const wPct = weekly ? weekly.remainingFraction * 100 : null;
-  const wCls = wPct !== null ? healthClass(wPct) : "";
+  const wPct = weekly ? weekly.remainingPct : null;
+  const wPctCls = wPct !== null ? healthClass(wPct) : "";
+  const wFillCls = weekly ? fillColorClass(weekly) : "neutral";
   const wPace = weekly ? computePacePct(weekly.resetTimeMs, nowMs, WEEKLY_WINDOW_MS) : null;
-  const wPaceTitle =
-    wPace !== null && wPct !== null
-      ? `线性节奏参考：此时均匀消耗应余 ${wPace.toFixed(0)}%，实际剩余 ${wPct.toFixed(1)}%`
-      : "";
-  const wCountdown = weekly ? formatCountdown(weekly.resetTimeMs, nowMs) : "暂无数据";
-  const wClock = weekly ? `${formatShanghaiShort(weekly.resetTimeMs)} 重置` : "-";
+  const wProjPct =
+    weekly && weekly.projectedRemainingAtResetPct !== null && weekly.projectedRemainingAtResetPct > 2
+      ? Math.min(98, weekly.projectedRemainingAtResetPct)
+      : null;
 
-  const fPct = fiveHour ? fiveHour.remainingFraction * 100 : null;
-  const fCls = fPct !== null ? healthClass(fPct) : "";
+  const trackTitle =
+    weekly && wPct !== null
+      ? [
+          `当前剩余 ${wPct.toFixed(1)}%（本周期已用 ${weekly.usedPct.toFixed(1)}%）`,
+          wPace !== null ? `时间线性参考 ${wPace.toFixed(0)}%` : "",
+          weekly.projectedRemainingAtResetPct !== null
+            ? `按当前速度重置时预计余 ${weekly.projectedRemainingAtResetPct.toFixed(1)}%`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
+
+  const wCountdown = weekly ? formatCountdownShort(weekly.resetTimeMs, nowMs) : "-";
+  const wClock = weekly ? formatShanghaiShort(weekly.resetTimeMs) : "-";
+  const runway = weekly ? runwaySummaryParts(weekly) : { label: "暂无数据", detail: "" };
+
+  let paceHtml = "";
+  if (weekly) {
+    const rateVal = weekly.effectiveRatePctPerDay.toFixed(1);
+    const suggestVal = weekly.suggestedDailyPct.toFixed(1);
+    const rateCls =
+      weekly.runwayStatus === "will_deplete"
+        ? "danger"
+        : weekly.runwayStatus === "tight"
+        ? "warn"
+        : weekly.runwayStatus === "safe"
+        ? "good"
+        : "";
+
+    const ratioPct =
+      weekly.paceRatio !== null
+        ? Math.max(0, Math.min(100, weekly.paceRatio * 100))
+        : 0;
+    const tokHint =
+      weekly.suggestedDailyTokens !== null
+        ? `<span class="pace-tok">≈ ${formatTokens(weekly.suggestedDailyTokens)}</span>`
+        : "";
+    const paceTitle = [
+      `当前消耗 ${weekly.effectiveRatePctPerHour.toFixed(2)}%/时（${rateSourceLabel(weekly.rateSource)}）`,
+      `建议上限 ${weekly.suggestedHourlyPct.toFixed(2)}%/时`,
+      weekly.estimatedTokensPer1Pct !== null
+        ? `约 ${formatTokens(weekly.estimatedTokensPer1Pct)} Tokens / 1%`
+        : "",
+      `距重置 ${weekly.remainingDaysBeforeReset.toFixed(1)} 天`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    paceHtml = `
+      <div class="pace-compare" title="${escapeHtml(paceTitle)}">
+        <div class="pace-cols">
+          <div class="pace-col">
+            <span class="pace-label">当前速度</span>
+            <div class="pace-val-row">
+              <span class="pace-num ${rateCls}">${rateVal}%</span>
+              <span class="pace-unit">/天</span>
+            </div>
+          </div>
+          <div class="pace-col">
+            <span class="pace-label">每日建议</span>
+            <div class="pace-val-row">
+              <span class="pace-num">${suggestVal}%</span>
+              <span class="pace-unit">/天</span>
+              ${tokHint}
+            </div>
+          </div>
+        </div>
+        <div class="pace-ratio-track">
+          <div class="pace-ratio-fill ${weekly.runwayStatus}" style="width:${ratioPct.toFixed(1)}%"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  const fPct = fiveHour ? fiveHour.remainingPct : null;
   const fIdle = Boolean(fiveHour?.isIdle5hSentinel);
+  const fCls = fiveHour
+    ? fiveHour.runwayStatus === "will_deplete"
+      ? "danger"
+      : fPct !== null
+      ? healthClass(fPct)
+      : ""
+    : "";
+  const fFillCls = fiveHour ? fillColorClass(fiveHour) : "neutral";
   const fPace =
     fiveHour && !fIdle ? computePacePct(fiveHour.resetTimeMs, nowMs, FIVE_HOUR_WINDOW_MS) : null;
-  const fPaceTitle =
-    fPace !== null && fPct !== null
-      ? `5小时线性参考：均匀消耗应余 ${fPace.toFixed(0)}%，实际剩余 ${fPct.toFixed(1)}%`
-      : "";
   const fResetText = !fiveHour
     ? "-"
     : fIdle
     ? "满额待用"
-    : formatCountdown(fiveHour.resetTimeMs, nowMs);
+    : fiveHour.runwayStatus === "will_deplete"
+    ? `${formatCountdownShort(fiveHour.resetTimeMs, nowMs)} · 偏快`
+    : formatCountdownShort(fiveHour.resetTimeMs, nowMs);
+  const fResetCls = fiveHour && !fIdle && fiveHour.runwayStatus === "will_deplete" ? "danger" : "";
+  const fTitle = fiveHour
+    ? fIdle
+      ? "5h 窗口满额待用，触发调用后开始计时"
+      : `5h 窗口：剩余 ${fiveHour.remainingPct.toFixed(1)}% · 速度 ${fiveHour.effectiveRatePctPerHour.toFixed(1)}%/时 · 建议 ≤${fiveHour.suggestedHourlyPct.toFixed(1)}%/时 · ${fiveHour.verdictText}`
+    : "";
 
   return `
-    <div class="quota-panel ${providerClass}">
+    <section class="quota-panel ${providerClass}">
       <div class="quota-hero-head">
         <div class="provider-id">
           <span class="provider-dot" aria-hidden="true"></span>
           <span class="provider-name">${escapeHtml(providerName)}</span>
-          <span class="window-tag">周额度</span>
         </div>
-        <div class="hero-pct ${wCls}">${wPct !== null ? `${wPct.toFixed(1)}%` : "-"}</div>
+        <div class="hero-pct ${wPctCls}">${wPct !== null ? `${wPct.toFixed(1)}%` : "-"}</div>
       </div>
 
-      <div class="track-wrap">
+      <div class="track-wrap" title="${escapeHtml(trackTitle)}">
         <div class="quota-track">
-          <div class="quota-fill ${wCls}" style="width:${wPct !== null ? Math.max(0, Math.min(100, wPct)).toFixed(2) : "0"}%"></div>
+          <div class="quota-fill ${wFillCls}" style="width:${wPct !== null ? Math.max(0, Math.min(100, wPct)).toFixed(2) : "0"}%"></div>
+          ${wProjPct !== null && wPct !== null && wProjPct < wPct - 1.5 ? `<div class="projected-tick" style="left:${wProjPct.toFixed(1)}%"></div>` : ""}
         </div>
-        ${wPace !== null ? `<div class="pace-tick" style="left:${wPace.toFixed(1)}%" title="${escapeHtml(wPaceTitle)}"></div>` : ""}
+        ${wPace !== null ? `<div class="pace-tick" style="left:${wPace.toFixed(1)}%"></div>` : ""}
       </div>
 
-      <div class="quota-hero-meta">
-        <span>${escapeHtml(wCountdown)}</span>
-        <span class="quota-hero-clock">${escapeHtml(wClock)}</span>
+      <div class="quota-status-row">
+        <div class="runway-status">
+          <span class="status-dot ${weekly?.runwayStatus ?? "insufficient"}" aria-hidden="true"></span>
+          <span class="runway-label">${escapeHtml(runway.label)}</span>
+          ${runway.detail ? `<span class="runway-detail">${escapeHtml(runway.detail)}</span>` : ""}
+        </div>
+        <div class="reset-info">
+          <span class="reset-countdown" data-countdown-ms="${weekly && weekly.resetTimeMs > 0 ? weekly.resetTimeMs : 0}">${escapeHtml(wCountdown)}</span>
+          <span class="reset-clock">${escapeHtml(wClock)}</span>
+        </div>
       </div>
 
-      <div class="quota-sub-row">
-        <span class="sub-label">5h 窗口</span>
+      ${paceHtml}
+
+      <div class="quota-sub-row" title="${escapeHtml(fTitle)}">
+        <span class="sub-label">5h</span>
         <div class="sub-track-wrap">
           <div class="quota-track slim">
-            <div class="quota-fill ${fCls}" style="width:${fPct !== null ? Math.max(0, Math.min(100, fPct)).toFixed(2) : "0"}%"></div>
+            <div class="quota-fill ${fFillCls}" style="width:${fPct !== null ? Math.max(0, Math.min(100, fPct)).toFixed(2) : "0"}%"></div>
           </div>
-          ${fPace !== null ? `<div class="pace-tick" style="left:${fPace.toFixed(1)}%" title="${escapeHtml(fPaceTitle)}"></div>` : ""}
+          ${fPace !== null ? `<div class="pace-tick" style="left:${fPace.toFixed(1)}%"></div>` : ""}
         </div>
         <span class="sub-pct ${fCls}">${fPct !== null ? `${fPct.toFixed(1)}%` : "-"}</span>
-        <span class="sub-reset">${escapeHtml(fResetText)}</span>
+        <span class="sub-reset ${fResetCls}" data-countdown-ms="${fiveHour && !fIdle && fiveHour.resetTimeMs > 0 ? fiveHour.resetTimeMs : 0}">${escapeHtml(fResetText)}</span>
       </div>
-    </div>
+    </section>
   `;
-}
-
-function formatShanghaiFullTime(ms: number): string {
-  if (!ms || ms <= 86_400_000) return "-";
-  const d = new Date(ms + 8 * 3_600_000);
-  return `${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
 }
 
 function renderQuotaDeck(nowMs: number): string {
-  const payload = state.quota;
-  const live = payload?.report.liveStatus ?? [];
-  const officialTs =
-    payload?.report.meta?.timestamps?.officialQuotaCapturedAtMs ??
-    payload?.collectorStatus?.lastSuccessMs ??
-    0;
-
-  const timeTag = officialTs
-    ? `<span class="section-time">官方额度 ${escapeHtml(formatShanghaiFullTime(officialTs))} (Asia/Shanghai) · 每分钟采集</span>`
-    : `<span class="section-time">每分钟持久化采集</span>`;
-
-  const headerHtml = `
-    <div class="section-head">
-      <h2 class="section-title">官方剩余额度</h2>
-      ${timeTag}
-    </div>
-  `;
-
+  const buckets = state.panel?.quota.buckets ?? [];
   const noticeHtml = [
     state.quotaNotice
       ? `<div class="notice-note" style="border-left-color:var(--good)">${escapeHtml(state.quotaNotice)}</div>`
@@ -299,23 +414,21 @@ function renderQuotaDeck(nowMs: number): string {
       : "",
   ].join("");
 
-  if (!payload || live.length === 0) {
+  if (buckets.length === 0) {
     return `
-      ${headerHtml}
       ${noticeHtml}
       <div class="quota-empty-bar">
-        <span>${state.quotaLoading || state.quotaCollecting ? "正在读取或采集官方额度..." : "尚无官方额度快照，点击右上角「刷新」同步最新额度"}</span>
+        ${state.quotaCollecting ? "正在同步官方额度..." : "尚无额度快照，点击右上角「刷新」同步"}
       </div>
     `;
   }
 
-  const gWeekly = live.find((b) => b.bucketId === "gemini-weekly");
-  const g5h = live.find((b) => b.bucketId === "gemini-5h");
-  const pWeekly = live.find((b) => b.bucketId === "3p-weekly");
-  const p5h = live.find((b) => b.bucketId === "3p-5h");
+  const gWeekly = buckets.find((b) => b.bucketId === "gemini-weekly");
+  const g5h = buckets.find((b) => b.bucketId === "gemini-5h");
+  const pWeekly = buckets.find((b) => b.bucketId === "3p-weekly");
+  const p5h = buckets.find((b) => b.bucketId === "3p-5h");
 
   return `
-    ${headerHtml}
     ${noticeHtml}
     <div class="quota-deck">
       ${renderProviderPanel({
@@ -336,298 +449,209 @@ function renderQuotaDeck(nowMs: number): string {
   `;
 }
 
-function renderStatRail(d: DashboardData): string {
-  const { kpi } = d;
+function renderTokenOverview(t: TokenSummary): string {
+  const { kpi } = t;
   const hitPct = Math.max(0, Math.min(100, kpi.hitRate * 100));
-  const totalAllTokens = kpi.totalInput + kpi.totalOutput;
+  const heroMeta =
+    kpi.activeDays > 1
+      ? `日均 ${formatTokens(kpi.avgDailyTokens)} · ${kpi.totalCalls.toLocaleString()} 次 · ${kpi.conversationCount} 会话`
+      : `${kpi.totalCalls.toLocaleString()} 次 · ${kpi.conversationCount} 会话`;
 
   return `
-    <div class="stat-rail">
-      <div class="stat-cell">
-        <div>
-          <div class="stat-label"><span>等效花费</span><span class="stat-unit">USD</span></div>
-          <div class="stat-val">${formatUsd(kpi.estimatedCost)}</div>
-        </div>
-        <div class="stat-sub">缓存已省 <span class="accent-good">${formatUsd(kpi.cacheSavings)}</span></div>
-      </div>
-
-      <div class="stat-cell">
-        <div>
-          <div class="stat-label"><span>缓存命中率</span></div>
-          <div class="stat-val">${hitPct.toFixed(1)}%</div>
-        </div>
-        <div class="micro-bar-row">
-          <div class="micro-track"><div class="micro-fill" style="width:${hitPct.toFixed(1)}%"></div></div>
-          <span class="micro-text">命中 ${formatTokens(kpi.cacheRead)}</span>
+    <section class="token-overview" aria-label="Token 消耗总览">
+      <div class="tok-hero">
+        <span class="tok-kicker">消耗 Tokens</span>
+        <div class="tok-hero-row">
+          <span class="tok-hero-val">${formatTokens(kpi.totalTokens)}</span>
+          <span class="tok-hero-meta">${escapeHtml(heroMeta)}</span>
         </div>
       </div>
 
-      <div class="stat-cell">
-        <div>
-          <div class="stat-label"><span>总 Token</span></div>
-          <div class="stat-val">${formatTokens(totalAllTokens)}</div>
+      <div class="tok-breakdown">
+        <div class="tok-part">
+          <div class="tok-part-head">
+            <span class="tok-part-label">输入</span>
+            <span class="tok-part-val">${formatTokens(kpi.totalInput)}</span>
+          </div>
+          <div class="tok-part-sub">
+            <div class="micro-track"><div class="micro-fill" style="width:${hitPct.toFixed(1)}%"></div></div>
+            <span>${hitPct.toFixed(0)}% 命中</span>
+          </div>
         </div>
-        <div class="stat-sub">输入 ${formatTokens(kpi.totalInput)} / 输出 ${formatTokens(kpi.totalOutput)}</div>
-      </div>
 
-      <div class="stat-cell">
-        <div>
-          <div class="stat-label"><span>调用次数</span></div>
-          <div class="stat-val">${kpi.totalCalls.toLocaleString()}</div>
+        <div class="tok-part">
+          <div class="tok-part-head">
+            <span class="tok-part-label">输出</span>
+            <span class="tok-part-val">${formatTokens(kpi.totalOutput)}</span>
+          </div>
+          <div class="tok-part-sub">
+            <span>可见 ${formatTokens(kpi.visibleOutput)} · 思考 ${formatTokens(kpi.totalThinking)}</span>
+          </div>
         </div>
-        <div class="stat-sub">${kpi.conversationCount} 个会话</div>
       </div>
-    </div>
+    </section>
   `;
 }
 
-function renderModelDistribution(d: DashboardData): string {
-  const priceTag = d.pricing.isCustom ? "自定义单价" : "默认单价";
-  if (d.models.length === 0) {
-    return `
-      <section class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title">模型分布</h2>
-          <span class="panel-meta">${priceTag}</span>
-        </div>
-        <div class="empty-box">暂无模型数据</div>
-      </section>
-    `;
+function getDisplayModels(t: TokenSummary) {
+  const ranked = [...t.models].sort((a, b) => b.totalTokens - a.totalTokens);
+  const visible = ranked.slice(0, 7);
+  const tail = ranked.slice(7);
+  if (tail.length > 0) {
+    const tailSum = tail.reduce(
+      (acc, m) => {
+        acc.calls += m.calls;
+        acc.totalInput += m.totalInput;
+        acc.cacheRead += m.cacheRead;
+        acc.output += m.output;
+        acc.totalTokens += m.totalTokens;
+        return acc;
+      },
+      { calls: 0, totalInput: 0, cacheRead: 0, output: 0, totalTokens: 0 }
+    );
+    visible.push({
+      model: `其他 ${tail.length} 个模型`,
+      quotaGroup: "other",
+      calls: tailSum.calls,
+      totalInput: tailSum.totalInput,
+      cacheRead: tailSum.cacheRead,
+      uncachedInput: Math.max(0, tailSum.totalInput - tailSum.cacheRead),
+      output: tailSum.output,
+      thinking: 0,
+      totalTokens: tailSum.totalTokens,
+      hitRate: tailSum.totalInput > 0 ? tailSum.cacheRead / tailSum.totalInput : 0,
+    });
+  }
+  return visible;
+}
+
+function renderModelDistribution(t: TokenSummary): { html: string; visibleModels: ReturnType<typeof getDisplayModels> } {
+  if (t.models.length === 0) {
+    return {
+      visibleModels: [],
+      html: `
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">模型分布</h2>
+          </div>
+          <div class="empty-box">暂无模型数据</div>
+        </section>
+      `,
+    };
   }
 
-  const totalCost = d.models.reduce((sum, m) => sum + Math.max(0, m.cost), 0);
-  const totalInput = d.models.reduce((sum, m) => sum + Math.max(0, m.totalInput), 0);
-  const useCostShare = totalCost > 0;
-  const denom = useCostShare ? totalCost : Math.max(1, totalInput);
-
-  const ranked = [...d.models].sort((a, b) =>
-    useCostShare ? b.cost - a.cost : b.totalInput - a.totalInput
+  const visible = getDisplayModels(t);
+  const totalTok = Math.max(
+    1,
+    visible.reduce((sum, m) => sum + Math.max(0, m.totalTokens), 0)
   );
 
-  const shareSegs = ranked
+  const shareSegs = visible
     .map((m, idx) => {
-      const share = ((useCostShare ? m.cost : m.totalInput) / denom) * 100;
+      const share = (m.totalTokens / totalTok) * 100;
       if (share <= 0) return "";
       const color = MODEL_COLORS[idx % MODEL_COLORS.length];
-      return `<div class="model-share-seg" style="width:${share.toFixed(2)}%;background:${color}" title="${escapeHtml(m.model)} ${share.toFixed(1)}%"></div>`;
+      return `<div class="model-share-seg" style="width:${share.toFixed(2)}%;background:${color}"></div>`;
     })
     .join("");
 
-  const rowsHtml = ranked
+  const rowsHtml = visible
     .map((m, idx) => {
-      const share = ((useCostShare ? m.cost : m.totalInput) / denom) * 100;
+      const share = (m.totalTokens / totalTok) * 100;
       const color = MODEL_COLORS[idx % MODEL_COLORS.length];
       return `
-        <div class="model-row">
+        <div class="model-row" data-midx="${idx}">
           <div class="model-row-top">
             <span class="model-name-wrap">
               <span class="model-dot" style="background:${color}"></span>
               <span class="model-name">${escapeHtml(m.model)}</span>
             </span>
-            <span class="model-cost-wrap">
-              <span class="model-cost">${formatUsd(m.cost)}</span>
+            <span class="model-num-wrap">
+              <span class="model-tokens">${formatTokens(m.totalTokens)}</span>
               <span class="model-share">${share.toFixed(0)}%</span>
             </span>
           </div>
-          <div class="model-row-bottom">
-            <div class="model-bar-track">
-              <div class="model-bar-fill" style="width:${Math.max(2, share).toFixed(1)}%;background:${color}"></div>
-            </div>
-            <span class="model-stats">${m.calls.toLocaleString()} 次 · ${formatTokens(m.totalInput)} · 命中 ${(m.hitRate * 100).toFixed(0)}%</span>
+          <div class="model-bar-track">
+            <div class="model-bar-fill" style="width:${Math.max(2, share).toFixed(1)}%;background:${color}"></div>
           </div>
         </div>
       `;
     })
     .join("");
 
-  return `
-    <section class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">模型分布</h2>
-        <span class="panel-meta">${priceTag}</span>
-      </div>
-      <div class="model-share-bar">${shareSegs}</div>
-      <div class="model-list">${rowsHtml}</div>
-    </section>
-  `;
-}
-
-function renderAnalyticsSplit(d: DashboardData): string {
-  const days = d.dailySeries.length;
-  const sumIn = d.dailySeries.reduce((s, p) => s + p.totalInput, 0);
-  const maxIn = days > 0 ? Math.max(...d.dailySeries.map((p) => p.totalInput)) : 0;
-  const dailyMeta =
-    days > 0 ? `日均 ${formatTokens(sumIn / days)} / 峰值 ${formatTokens(maxIn)}` : "暂无日汇总";
-
-  return `
-    <div class="analytics-split">
+  return {
+    visibleModels: visible,
+    html: `
       <section class="panel">
         <div class="panel-head">
-          <div>
-            <h2 class="panel-title">每日消耗</h2>
-            <div class="panel-meta">${dailyMeta}</div>
-          </div>
-          <div class="legend">
-            <span class="legend-item"><i class="swatch" style="background:var(--bar-cached)"></i>缓存命中</span>
-            <span class="legend-item"><i class="swatch" style="background:var(--bar-uncached)"></i>未命中输入</span>
-          </div>
+          <h2 class="panel-title">模型分布</h2>
         </div>
-        <div id="chart-daily-tokens" class="svg-wrap"></div>
+        <div class="model-share-bar">${shareSegs}</div>
+        <div class="model-list" id="model-list">${rowsHtml}</div>
       </section>
-
-      ${renderModelDistribution(d)}
-    </div>
-  `;
+    `,
+  };
 }
 
-function renderTelemetryBand(): string {
-  const payload = state.quota;
-  if (!payload) return "";
-
-  const rolling = payload.report.rollingCapacities ?? [];
-  const offset = payload.report.timeOffsetAnalysis;
-  const postStop = payload.report.postStopObservation;
-
-  const availBuckets = [...new Set(rolling.map((r) => r.bucketId))];
-  if (availBuckets.length > 0 && !availBuckets.includes(state.telemetryBucket)) {
-    state.telemetryBucket = availBuckets[0];
-  }
-
-  const activeBucket = state.telemetryBucket;
-  const bucketLabel = activeBucket.startsWith("3p") ? "Claude / GPT" : "Gemini";
-  const byKey = new Map(
-    rolling.filter((r) => r.bucketId === activeBucket).map((r) => [r.windowKey, r])
-  );
-
-  const winOrder: Array<{ key: "15m" | "1h" | "6h" | "24h"; label: string }> = [
-    { key: "15m", label: "15 分钟" },
-    { key: "1h", label: "1 小时" },
-    { key: "6h", label: "6 小时" },
-    { key: "24h", label: "24 小时" },
-  ];
-
-  const cellsHtml = winOrder
-    .map(({ key, label }) => {
-      const w = byKey.get(key);
-      if (!w || w.conclusionStatus === "no_data") {
-        return `
-          <div class="rolling-cell">
-            <div class="rolling-top"><span>${label}</span><span class="rolling-badge">采样中</span></div>
-            <div class="rolling-val muted">暂无样本</div>
-            <div class="rolling-sub">至少需要 2 次快照</div>
-          </div>
-        `;
-      }
-      if (w.conclusionStatus === "incomplete_logs") {
-        return `
-          <div class="rolling-cell">
-            <div class="rolling-top"><span>${label}</span><span class="rolling-badge">日志不全</span></div>
-            <div class="rolling-val muted">暂不出具</div>
-            <div class="rolling-sub">净耗 ${w.netDropPct.toFixed(1)}% · 缺本地调用</div>
-          </div>
-        `;
-      }
-      if (w.conclusionStatus !== "conclusive" || w.estimatedFullPoolUsd === null) {
-        return `
-          <div class="rolling-cell">
-            <div class="rolling-top"><span>${label}</span><span class="rolling-badge">未达 5%</span></div>
-            <div class="rolling-val muted">待积累</div>
-            <div class="rolling-sub">净耗 ${w.netDropPct.toFixed(2)}% / 5% 门槛</div>
-          </div>
-        `;
-      }
-      return `
-        <div class="rolling-cell" title="${escapeHtml(w.reason)}">
-          <div class="rolling-top"><span>${label}</span><span class="rolling-badge ok">有效</span></div>
-          <div class="rolling-val">${formatUsd(w.estimatedFullPoolUsd)}</div>
-          <div class="rolling-sub">净耗 ${w.netDropPct.toFixed(1)}% · ${w.usdPer1Pct !== null ? `${formatUsd(w.usdPer1Pct)}/1%` : "-"}</div>
-        </div>
-      `;
-    })
-    .join("");
-
-  const switcherHtml =
-    availBuckets.length > 1
-      ? `<div class="seg" role="group" aria-label="容量窗口分组">${availBuckets
-          .map((id) => {
-            const lbl = id.startsWith("3p") ? "Claude / GPT" : "Gemini";
-            return `<button class="seg-btn ${id === activeBucket ? "active" : ""}" data-tgroup="${escapeHtml(id)}">${lbl}</button>`;
-          })
-          .join("")}</div>`
-      : `<span class="panel-meta">${availBuckets.length === 1 ? `${bucketLabel} 滚动池容量（达 5% 净耗输出）` : "每分钟追踪"}</span>`;
-
-  const offsetText = offset?.summary ?? "扣减样本不足，暂无法测定时间偏移";
-  const postStopText = postStop?.summary ?? "停用后将每分钟续采以观测延迟补扣";
-  const postDotClass = postStop?.delayedDeductionDetected
-    ? "warn"
-    : postStop?.isCurrentlyIdle
-    ? "good"
+function renderAnalyticsSplit(t: TokenSummary): { html: string; visibleModels: ReturnType<typeof getDisplayModels> } {
+  const showLegend = t.dailySeries.length >= 2;
+  const legendHtml = showLegend
+    ? `<div class="legend">
+         <span class="legend-item"><i class="swatch" style="background:var(--bar-cached)"></i>缓存</span>
+         <span class="legend-item"><i class="swatch" style="background:var(--bar-uncached)"></i>新输入</span>
+       </div>`
     : "";
+  const modelDist = renderModelDistribution(t);
 
-  return `
-    <section class="telemetry-band">
-      <div class="telemetry-head">
-        <div>
-          <h2 class="panel-title">滚动有效容量与延迟观测</h2>
-        </div>
-        ${switcherHtml}
+  return {
+    visibleModels: modelDist.visibleModels,
+    html: `
+      <div class="analytics-split">
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">${t.dailySeries.length === 1 ? "Token 构成" : "消耗趋势"}</h2>
+            ${legendHtml}
+          </div>
+          <div id="chart-daily-tokens" class="svg-wrap"></div>
+        </section>
+        ${modelDist.html}
       </div>
-      <div class="rolling-grid">${cellsHtml}</div>
-      <div class="telemetry-foot">
-        <div class="telemetry-foot-cell">
-          <span class="foot-label"><span class="status-dot ${offset && offset.sampleCount > 0 ? "good" : ""}"></span>扣减时间偏移</span>
-          <span class="foot-val" title="${escapeHtml(offsetText)}">${escapeHtml(offsetText)}</span>
-        </div>
-        <div class="telemetry-foot-cell">
-          <span class="foot-label"><span class="status-dot ${postDotClass}"></span>停用延迟补扣</span>
-          <span class="foot-val" title="${escapeHtml(postStopText)}">${escapeHtml(postStopText)}</span>
-        </div>
-      </div>
-    </section>
-  `;
+    `,
+  };
 }
 
 function setHeaderMeta(): void {
   const metaEl = document.getElementById("meta-line");
   if (!metaEl) return;
   if (state.quotaCollecting) {
-    metaEl.textContent = "正在采集官方额度快照（约 6 秒）...";
+    metaEl.textContent = "同步中";
+    metaEl.title = "本地统计已更新，后台正在采集最新官方额度";
     return;
   }
-  if (state.loading || state.quotaLoading) {
-    metaEl.textContent = state.dashboard ? "正在同步数据..." : "正在读取本地数据...";
+  if (!state.panel) {
+    metaEl.textContent = state.loading ? "读取中" : "--:--";
     return;
   }
-  if (!state.dashboard) {
-    metaEl.textContent = "准备就绪";
-    return;
-  }
-  const logMs =
-    state.quota?.report?.meta?.timestamps?.localLogCapturedAtMs ??
-    state.dashboard.meta.localLogCapturedAtMs ??
-    (Date.parse(state.dashboard.meta.generatedAt) || Date.now());
-  const d = new Date(logMs + 8 * 3_600_000);
-  const dt = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
-  metaEl.textContent = `本地日志 ${dt} (Asia/Shanghai)`;
+  const logMs = state.panel.tokens.meta.localLogCapturedAtMs || Date.now();
+  const quotaMs = state.panel.quota.officialQuotaCapturedAtMs;
+  metaEl.textContent = formatShanghaiClock(logMs);
+  metaEl.title = quotaMs
+    ? `本地统计 ${formatShanghaiFullTime(logMs)} · 官方快照 ${formatShanghaiFullTime(quotaMs)} (Asia/Shanghai)`
+    : `本地统计 ${formatShanghaiFullTime(logMs)} (Asia/Shanghai)`;
 }
 
 function syncLoadingUi(): void {
   setHeaderMeta();
-  const isBusy = Boolean(state.loading || state.quotaLoading || state.quotaCollecting);
+  const isBusy = Boolean(state.loading || state.quotaCollecting);
   const bar = document.getElementById("global-loading-bar");
   if (bar) bar.hidden = !isBusy;
 
   const refreshBtn = document.getElementById("btn-refresh") as HTMLButtonElement | null;
   if (refreshBtn) {
-    refreshBtn.disabled = isBusy;
+    refreshBtn.disabled = state.quotaCollecting;
     refreshBtn.classList.toggle("is-spinning", isBusy);
     const lbl = refreshBtn.querySelector(".refresh-label");
-    if (lbl) lbl.textContent = isBusy ? "同步中" : "刷新";
-  }
-
-  const root = document.getElementById("main-content");
-  if (root) {
-    root.classList.toggle("is-refreshing", isBusy && Boolean(state.dashboard));
+    if (lbl) lbl.textContent = state.quotaCollecting ? "同步中" : "刷新";
   }
 }
 
@@ -637,96 +661,99 @@ function render(): void {
   const root = document.getElementById("main-content");
   if (!root) return;
 
-  if (state.error && !state.dashboard) {
+  if (state.error && !state.panel) {
     root.innerHTML = `<div class="empty-box">加载失败：${escapeHtml(state.error)}</div>`;
     return;
   }
 
-  if (!state.dashboard) {
+  if (!state.panel) {
     return;
   }
 
-  const d = state.dashboard;
-  const nowMs =
-    state.quota?.report?.meta?.nowMs ??
-    (Date.parse(d.meta.generatedAt) || Date.now());
+  const t = state.panel.tokens;
+  const nowMs = Date.now();
+  const split = renderAnalyticsSplit(t);
 
   root.innerHTML = `
     ${renderQuotaDeck(nowMs)}
-    ${renderStatRail(d)}
-    ${renderAnalyticsSplit(d)}
-    ${renderTelemetryBand()}
+    ${renderTokenOverview(t)}
+    ${split.html}
   `;
-
-  root.querySelectorAll<HTMLButtonElement>("[data-tgroup]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const next = btn.dataset.tgroup;
-      if (!next || next === state.telemetryBucket) return;
-      state.telemetryBucket = next;
-      render();
-    });
-  });
 
   const chartBox = document.getElementById("chart-daily-tokens");
   if (chartBox) {
-    renderDailyTokensBarChart(chartBox, d.dailySeries);
+    renderDailyTokensBarChart(chartBox, t.dailySeries);
+  }
+
+  const modelList = document.getElementById("model-list");
+  if (modelList && split.visibleModels.length > 0) {
+    modelList.addEventListener("mousemove", (ev) => {
+      const row = (ev.target as Element | null)?.closest<HTMLElement>(".model-row");
+      if (!row) {
+        hideTooltip();
+        return;
+      }
+      const m = split.visibleModels[Number(row.dataset.midx)];
+      if (!m) return;
+      showTooltip(
+        ev,
+        `<div class="tt-title">${escapeHtml(m.model)}</div>
+         <div class="tt-row"><span>总消耗</span><strong>${formatTokens(m.totalTokens)}</strong></div>
+         <div class="tt-row"><span>输入</span><strong>${formatTokens(m.totalInput)} (命中 ${(m.hitRate * 100).toFixed(1)}%)</strong></div>
+         <div class="tt-row"><span>输出</span><strong>${formatTokens(m.output)}</strong></div>
+         <div class="tt-row"><span>调用次数</span><strong>${m.calls.toLocaleString()} 次</strong></div>`
+      );
+    });
+    modelList.addEventListener("mouseleave", () => hideTooltip());
   }
 }
 
-async function fetchDashboard(): Promise<void> {
-  const reqId = ++dashboardReqSeq;
+function updateCountdownsOnly(): void {
+  const nowMs = Date.now();
+  document.querySelectorAll<HTMLElement>("[data-countdown-ms]").forEach((el) => {
+    const ms = Number(el.dataset.countdownMs);
+    if (ms > 86_400_000) {
+      el.textContent = formatCountdownShort(ms, nowMs);
+    }
+  });
+}
+
+async function fetchPanel(forceScan = false): Promise<void> {
+  const reqId = ++panelReqSeq;
   state.loading = true;
   state.error = "";
   syncLoadingUi();
   try {
     const res = await app.callServerTool({
-      name: "get_dashboard_data",
-      arguments: { range: state.range, includeSubagents: state.includeSubagents },
+      name: "get_panel_data",
+      arguments: {
+        range: state.range,
+        includeSubagents: state.includeSubagents,
+        forceScan,
+      },
     });
-    if (reqId !== dashboardReqSeq) return;
+    if (reqId !== panelReqSeq) return;
     if (res.structuredContent) {
-      state.dashboard = res.structuredContent as unknown as DashboardData;
+      state.panel = res.structuredContent as unknown as FastPanelPayload;
     }
   } catch (err) {
-    if (reqId !== dashboardReqSeq) return;
+    if (reqId !== panelReqSeq) return;
     state.error = err instanceof Error ? err.message : String(err);
   } finally {
-    if (reqId === dashboardReqSeq) {
+    if (reqId === panelReqSeq) {
       state.loading = false;
       render();
     }
   }
 }
 
-async function fetchQuota(): Promise<void> {
-  state.quotaLoading = true;
-  state.quotaError = "";
-  syncLoadingUi();
-  try {
-    const res = await app.callServerTool({
-      name: "get_quota_audit_data",
-      arguments: {
-        range: state.range,
-        includeSubagents: state.includeSubagents,
-      },
-    });
-    if (res.structuredContent) {
-      state.quota = res.structuredContent as unknown as QuotaPayload;
-    }
-  } catch (err) {
-    state.quotaError = err instanceof Error ? err.message : String(err);
-  } finally {
-    state.quotaLoading = false;
-    render();
-  }
-}
-
-async function collectQuotaNow(): Promise<void> {
-  state.quotaCollecting = true;
+async function refreshAll(): Promise<void> {
   state.quotaError = "";
   state.quotaNotice = "";
+  await fetchPanel(true);
+
+  state.quotaCollecting = true;
   syncLoadingUi();
-  render();
   try {
     const res = await app.callServerTool({
       name: "refresh_quota_snapshot",
@@ -737,15 +764,15 @@ async function collectQuotaNow(): Promise<void> {
       },
     });
     if (res.structuredContent) {
-      const sc = res.structuredContent as unknown as QuotaPayload & {
+      const sc = res.structuredContent as unknown as {
+        panel?: FastPanelPayload;
         collectResult?: { collected: boolean; reason?: string; error?: string; waitMs?: number };
       };
-      state.quota = {
-        collectorStatus: sc.collectorStatus,
-        report: sc.report,
-      };
+      if (sc.panel) {
+        state.panel = sc.panel;
+      }
       if (sc.collectResult?.collected) {
-        state.quotaNotice = "已更新最新官方额度";
+        state.quotaNotice = "已同步最新官方额度";
       } else if (sc.collectResult?.reason === "interval" || sc.collectResult?.reason === "leased") {
         state.quotaNotice = `刚采集过，约 ${Math.ceil((sc.collectResult.waitMs ?? 10000) / 1000)} 秒后再试`;
       } else if (sc.collectResult?.error) {
@@ -760,37 +787,28 @@ async function collectQuotaNow(): Promise<void> {
   }
 }
 
-async function refreshAllWithQuota(): Promise<void> {
-  state.quotaError = "";
-  state.quotaNotice = "";
-  await Promise.all([fetchDashboard(), fetchQuota()]);
-  await collectQuotaNow();
-}
-
-function refreshCachedViews(): void {
-  void Promise.all([fetchDashboard(), fetchQuota()]);
-}
-
 function bindGlobalControls(): void {
   document.querySelectorAll<HTMLButtonElement>(".topbar-controls .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.range as RangeKey | undefined;
       if (!next || next === state.range) return;
       state.range = next;
-      document.querySelectorAll(".topbar-controls .seg-btn").forEach((b) => b.classList.remove("active"));
+      document
+        .querySelectorAll(".topbar-controls .seg-btn")
+        .forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      refreshCachedViews();
+      void fetchPanel(false);
     });
   });
 
   const subToggle = document.getElementById("toggle-subagents") as HTMLInputElement | null;
   subToggle?.addEventListener("change", () => {
     state.includeSubagents = subToggle.checked;
-    refreshCachedViews();
+    void fetchPanel(false);
   });
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
-    void refreshAllWithQuota();
+    void refreshAll();
   });
 }
 
@@ -816,16 +834,11 @@ async function boot(): Promise<void> {
   };
 
   app.ontoolresult = (result) => {
-    const sc = result?.structuredContent as
-      | (DashboardData & { quotaAudit?: QuotaPayload })
-      | undefined;
-    if (sc && sc.kpi) {
-      state.dashboard = sc;
-      state.range = sc.meta.range;
-      state.includeSubagents = sc.meta.includeSubagents;
-      if (sc.quotaAudit) {
-        state.quota = sc.quotaAudit;
-      }
+    const sc = result?.structuredContent as FastPanelPayload | undefined;
+    if (sc && sc.tokens && sc.quota) {
+      state.panel = sc;
+      state.range = sc.tokens.meta.range;
+      state.includeSubagents = sc.tokens.meta.includeSubagents;
       document.querySelectorAll<HTMLButtonElement>(".topbar-controls .seg-btn").forEach((b) => {
         b.classList.toggle("active", b.dataset.range === state.range);
       });
@@ -842,27 +855,27 @@ async function boot(): Promise<void> {
   await app.connect();
   syncHostTheme();
 
-  // Give host 40ms to deliver initial ontoolresult before triggering fallback fetch
-  if (!state.dashboard || !state.quota) {
+  if (!state.panel) {
     await new Promise((r) => setTimeout(r, 40));
   }
 
-  const pendingInit: Array<Promise<void>> = [];
-  if (!state.dashboard) pendingInit.push(fetchDashboard());
-  if (!state.quota) pendingInit.push(fetchQuota());
-  if (pendingInit.length > 0) {
-    await Promise.all(pendingInit);
+  if (!state.panel) {
+    await fetchPanel(false);
   }
 
-  // Silently sync cached snapshots & refresh countdowns every 60s while panel is open
+  setInterval(() => {
+    if (document.visibilityState === "visible") {
+      updateCountdownsOnly();
+    }
+  }, 30_000);
+
   setInterval(() => {
     if (
       document.visibilityState === "visible" &&
       !state.loading &&
-      !state.quotaLoading &&
       !state.quotaCollecting
     ) {
-      refreshCachedViews();
+      void fetchPanel(false);
     }
   }, 60_000);
 }

@@ -89,6 +89,75 @@ interface ParsedDbEntry {
 }
 
 const PARSE_CACHE_SCHEMA_VER = 2;
+const ROLLUP_CACHE_SCHEMA_VER = 2;
+
+// [dateStr, model, calls, uncached, cached, output, thinking, visibleOutput]
+export type RollupTuple = [string, string, number, number, number, number, number, number];
+
+interface RollupDbEntry {
+  cid: string;
+  dbMtimeMs: number;
+  dbSize: number;
+  walMtimeMs: number;
+  walSize: number;
+  firstTs: number;
+  lastTs: number;
+  isSubagent: boolean;
+  callsCount: number;
+  dedupDropped: number;
+  tuples: RollupTuple[];
+}
+
+export interface FastTokenSummary {
+  meta: {
+    range: TimeRange;
+    includeSubagents: boolean;
+    generatedAt: string;
+    localLogCapturedAtMs: number;
+    timezone: string;
+    rollupVersion: number;
+  };
+  kpi: {
+    conversationCount: number;
+    totalCalls: number;
+    totalInput: number;
+    cacheRead: number;
+    uncachedInput: number;
+    hitRate: number;
+    totalOutput: number;
+    visibleOutput: number;
+    totalThinking: number;
+    totalTokens: number;
+    avgDailyTokens: number;
+    activeDays: number;
+    deduplicatedRows: number;
+  };
+  dailySeries: Array<{
+    date: string;
+    calls: number;
+    cacheRead: number;
+    uncachedInput: number;
+    totalInput: number;
+    output: number;
+    thinking: number;
+    totalTokens: number;
+    hitRate: number;
+  }>;
+  models: Array<{
+    model: string;
+    quotaGroup: QuotaGroupKey;
+    calls: number;
+    totalInput: number;
+    cacheRead: number;
+    uncachedInput: number;
+    output: number;
+    thinking: number;
+    totalTokens: number;
+    hitRate: number;
+  }>;
+  groupTokens24h: { gemini: number; "3p": number };
+  groupTokensCycle7d: { gemini: number; "3p": number };
+}
 
 const MISS_REASON_LIST: MissReason[] = [
   "normal_hit",
@@ -325,6 +394,20 @@ export class AntigravityAnalyzer {
     walSize: number;
     map: Map<string, ConvSummaryMeta>;
   } | null = null;
+  private rollupLoaded = false;
+  private rollupVersion = 0;
+  private rollupMap = new Map<string, RollupDbEntry>();
+  private dedupOwners = new Map<string, { cid: string; firstTs: number }>();
+  private knownDirMtimeMs = -1;
+  private knownDbFiles = new Set<string>();
+  private lastFullSweepMs = 0;
+  private lastSyncCheckMs = 0;
+  private groupTokens24hCache: {
+    rollupVersion: number;
+    minuteBucket: number;
+    includeSubagents: boolean;
+    value: { gemini: number; "3p": number };
+  } | null = null;
 
   constructor(options?: { antigravityHome?: string; cacheDbPath?: string }) {
     this.antigravityHome = options?.antigravityHome ?? ANTIGRAVITY_HOME;
@@ -353,6 +436,30 @@ export class AntigravityAnalyzer {
           payload_json TEXT NOT NULL
         );
         DELETE FROM conv_parse_cache WHERE schema_ver != ${PARSE_CACHE_SCHEMA_VER};
+        CREATE TABLE IF NOT EXISTS conv_rollup_index (
+          cid TEXT PRIMARY KEY,
+          schema_ver INTEGER NOT NULL,
+          db_mtime_ms REAL NOT NULL,
+          db_size INTEGER NOT NULL,
+          wal_mtime_ms REAL NOT NULL,
+          wal_size INTEGER NOT NULL,
+          first_ts REAL NOT NULL,
+          last_ts REAL NOT NULL,
+          is_subagent INTEGER NOT NULL,
+          calls_count INTEGER NOT NULL,
+          dedup_dropped INTEGER NOT NULL,
+          rollup_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS dedup_key_owners (
+          dedup_key TEXT PRIMARY KEY,
+          owner_cid TEXT NOT NULL,
+          first_ts REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS rollup_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        DELETE FROM conv_rollup_index WHERE schema_ver != ${ROLLUP_CACHE_SCHEMA_VER};
       `);
       this.cacheDb = db;
     } catch {
@@ -422,7 +529,6 @@ export class AntigravityAnalyzer {
   ): ParsedDbEntry | null {
     if (!this.cacheDb) return null;
     try {
-      this.ensureDiskBulkLoaded();
       const bulkRow = this.diskBulkMap?.get(cid);
       if (bulkRow) {
         if (
@@ -892,6 +998,10 @@ export class AntigravityAnalyzer {
       files = fs.readdirSync(this.conversationsDir).filter((f) => f.endsWith(".db"));
     } catch {
       return { summaries, entries };
+    }
+
+    if (minMtimeMs === 0 || files.length > 50) {
+      this.ensureDiskBulkLoaded();
     }
 
     const activeIds = new Set<string>();
@@ -1441,6 +1551,726 @@ export class AntigravityAnalyzer {
       }
     }
     return `${count}:${Math.round(maxMtime)}:${totalBytes}`;
+  }
+
+  private buildRollupTuplesForEntry(
+    entry: ParsedDbEntry,
+    seenKeys: Set<string>,
+    isSubagent: boolean,
+    ownerMap?: Map<string, { cid: string; firstTs: number }>
+  ): RollupDbEntry {
+    const tupleMap = new Map<string, RollupTuple>();
+    let callsCount = 0;
+    let dedupDropped = 0;
+
+    for (const c of entry.calls) {
+      if (seenKeys.has(c.dedupKey)) {
+        dedupDropped += 1;
+        continue;
+      }
+      seenKeys.add(c.dedupKey);
+      if (ownerMap) {
+        ownerMap.set(c.dedupKey, { cid: entry.cid, firstTs: entry.firstTs });
+      }
+      const dateStr = c.ts > 0 ? toLocalDateStr(c.ts) : "unknown";
+      const key = `${dateStr}\0${c.model}`;
+      let t = tupleMap.get(key);
+      if (!t) {
+        t = [dateStr, c.model, 0, 0, 0, 0, 0, 0];
+        tupleMap.set(key, t);
+      }
+      t[2] += 1;
+      t[3] += c.uncached;
+      t[4] += c.cached;
+      t[5] += c.output;
+      t[6] += c.thinking;
+      t[7] += c.visibleOutput;
+      callsCount += 1;
+    }
+
+    return {
+      cid: entry.cid,
+      dbMtimeMs: entry.dbMtimeMs,
+      dbSize: entry.dbSize,
+      walMtimeMs: entry.walMtimeMs,
+      walSize: entry.walSize,
+      firstTs: entry.firstTs,
+      lastTs: entry.lastTs,
+      isSubagent,
+      callsCount,
+      dedupDropped,
+      tuples: [...tupleMap.values()],
+    };
+  }
+
+  private rebuildAllRollups(): void {
+    const { summaries, entries } = this.scanAll(0);
+    const sorted = [...entries].sort((a, b) => {
+      const subA = summaries.get(a.cid)?.isSubagent ? 1 : 0;
+      const subB = summaries.get(b.cid)?.isSubagent ? 1 : 0;
+      return subA - subB || a.firstTs - b.firstTs || a.cid.localeCompare(b.cid);
+    });
+    const seenKeys = new Set<string>();
+    const nextMap = new Map<string, RollupDbEntry>();
+    const nextOwners = new Map<string, { cid: string; firstTs: number }>();
+
+    for (const entry of sorted) {
+      const isSub = summaries.get(entry.cid)?.isSubagent ?? false;
+      const r = this.buildRollupTuplesForEntry(entry, seenKeys, isSub, nextOwners);
+      nextMap.set(entry.cid, r);
+    }
+
+    this.rollupMap = nextMap;
+    this.dedupOwners = nextOwners;
+    this.rollupLoaded = true;
+    this.rollupVersion += 1;
+    this.lastFullSweepMs = Date.now();
+    this.knownDbFiles = new Set([...nextMap.keys()].map((cid) => `${cid}.db`));
+
+    if (this.cacheDb) {
+      try {
+        this.cacheDb.exec("BEGIN IMMEDIATE");
+        this.cacheDb.exec("DELETE FROM conv_rollup_index");
+        this.cacheDb.exec("DELETE FROM dedup_key_owners");
+        const insRollup = this.cacheDb.prepare(
+          `INSERT INTO conv_rollup_index (
+            cid, schema_ver, db_mtime_ms, db_size, wal_mtime_ms, wal_size,
+            first_ts, last_ts, is_subagent, calls_count, dedup_dropped, rollup_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const r of nextMap.values()) {
+          insRollup.run(
+            r.cid,
+            ROLLUP_CACHE_SCHEMA_VER,
+            r.dbMtimeMs,
+            r.dbSize,
+            r.walMtimeMs,
+            r.walSize,
+            r.firstTs,
+            r.lastTs,
+            r.isSubagent ? 1 : 0,
+            r.callsCount,
+            r.dedupDropped,
+            JSON.stringify(r.tuples)
+          );
+        }
+        const insOwner = this.cacheDb.prepare(
+          `INSERT INTO dedup_key_owners (dedup_key, owner_cid, first_ts) VALUES (?, ?, ?)`
+        );
+        for (const [key, own] of nextOwners.entries()) {
+          insOwner.run(key, own.cid, own.firstTs);
+        }
+        this.cacheDb
+          .prepare(
+            `INSERT INTO rollup_meta (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+          )
+          .run("schema_ver", String(ROLLUP_CACHE_SCHEMA_VER));
+        this.cacheDb
+          .prepare(
+            `INSERT INTO rollup_meta (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+          )
+          .run("built", "1");
+        this.cacheDb.exec("COMMIT");
+      } catch {
+        try {
+          this.cacheDb.exec("ROLLBACK");
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private loadRollupFromDisk(): boolean {
+    if (!this.cacheDb) return false;
+    try {
+      const builtRow = this.cacheDb
+        .prepare("SELECT value FROM rollup_meta WHERE key = 'built'")
+        .get() as { value: string } | undefined;
+      const verRow = this.cacheDb
+        .prepare("SELECT value FROM rollup_meta WHERE key = 'schema_ver'")
+        .get() as { value: string } | undefined;
+      if (builtRow?.value !== "1" || verRow?.value !== String(ROLLUP_CACHE_SCHEMA_VER)) {
+        return false;
+      }
+
+      const rows = this.cacheDb
+        .prepare(
+          `SELECT cid, db_mtime_ms, db_size, wal_mtime_ms, wal_size,
+                  first_ts, last_ts, is_subagent, calls_count, dedup_dropped, rollup_json
+           FROM conv_rollup_index WHERE schema_ver = ?`
+        )
+        .all(ROLLUP_CACHE_SCHEMA_VER) as Array<{
+        cid: string;
+        db_mtime_ms: number;
+        db_size: number;
+        wal_mtime_ms: number;
+        wal_size: number;
+        first_ts: number;
+        last_ts: number;
+        is_subagent: number;
+        calls_count: number;
+        dedup_dropped: number;
+        rollup_json: string;
+      }>;
+
+      const map = new Map<string, RollupDbEntry>();
+      for (const r of rows) {
+        map.set(r.cid, {
+          cid: r.cid,
+          dbMtimeMs: r.db_mtime_ms,
+          dbSize: r.db_size,
+          walMtimeMs: r.wal_mtime_ms,
+          walSize: r.wal_size,
+          firstTs: r.first_ts,
+          lastTs: r.last_ts,
+          isSubagent: r.is_subagent === 1,
+          callsCount: r.calls_count,
+          dedupDropped: r.dedup_dropped,
+          tuples: JSON.parse(r.rollup_json) as RollupTuple[],
+        });
+      }
+      this.rollupMap = map;
+      this.rollupLoaded = true;
+      this.rollupVersion += 1;
+      const now = Date.now();
+      this.lastFullSweepMs = now;
+      this.lastSyncCheckMs = now;
+      this.knownDbFiles = new Set([...map.keys()].map((cid) => `${cid}.db`));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private lookupDedupOwner(dedupKey: string): { cid: string; firstTs: number } | null {
+    const mem = this.dedupOwners.get(dedupKey);
+    if (mem) return mem;
+    if (!this.cacheDb) return null;
+    try {
+      const row = this.cacheDb
+        .prepare("SELECT owner_cid, first_ts FROM dedup_key_owners WHERE dedup_key = ?")
+        .get(dedupKey) as { owner_cid: string; first_ts: number } | undefined;
+      if (!row) return null;
+      const owner = { cid: row.owner_cid, firstTs: row.first_ts };
+      this.dedupOwners.set(dedupKey, owner);
+      return owner;
+    } catch {
+      return null;
+    }
+  }
+
+  private syncRollupIncremental(forceFullSweep: boolean): void {
+    const nowMs = Date.now();
+    if (!forceFullSweep && this.rollupMap.size > 64 && nowMs - this.lastSyncCheckMs < 3_000) {
+      return;
+    }
+    this.lastSyncCheckMs = nowMs;
+
+    if (!fs.existsSync(this.conversationsDir)) {
+      if (this.rollupMap.size > 0) {
+        this.rollupMap.clear();
+        this.dedupOwners.clear();
+        this.rollupVersion += 1;
+      }
+      return;
+    }
+
+    const dirInfo = safeStatInfo(this.conversationsDir);
+    const dirChanged = dirInfo.mtimeMs !== this.knownDirMtimeMs;
+    const shouldFullSweep = forceFullSweep || nowMs - this.lastFullSweepMs > 60_000;
+
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(this.conversationsDir);
+    } catch {
+      return;
+    }
+
+    const dbFiles: string[] = [];
+    const walSet = new Set<string>();
+    for (const f of files) {
+      if (f.endsWith(".db")) {
+        dbFiles.push(f);
+      } else if (f.endsWith(".db-wal")) {
+        walSet.add(f.slice(0, -7));
+      }
+    }
+
+    // Check if any known DB was deleted
+    const currentCids = new Set<string>();
+    for (const f of dbFiles) currentCids.add(f.slice(0, -3));
+    for (const existingCid of this.rollupMap.keys()) {
+      if (!currentCids.has(existingCid)) {
+        this.rebuildAllRollups();
+        this.knownDirMtimeMs = dirInfo.mtimeMs;
+        return;
+      }
+    }
+
+    const summaries = this.loadSummariesMeta();
+    const candidateCids = new Set<string>();
+
+    if (shouldFullSweep || dbFiles.length <= 64) {
+      for (const cid of currentCids) candidateCids.add(cid);
+      this.lastFullSweepMs = nowMs;
+    } else {
+      // Check new files, active WAL files, and top 40 most recent sessions
+      for (const cid of currentCids) {
+        if (!this.rollupMap.has(cid) || walSet.has(cid)) {
+          candidateCids.add(cid);
+        }
+      }
+      const sortedByRecency = [...this.rollupMap.values()]
+        .sort((a, b) => b.dbMtimeMs - a.dbMtimeMs)
+        .slice(0, 15);
+      for (const r of sortedByRecency) {
+        candidateCids.add(r.cid);
+      }
+    }
+
+    this.knownDirMtimeMs = dirInfo.mtimeMs;
+    this.knownDbFiles = new Set(dbFiles);
+    if (dirChanged) {
+      // Ensure any newly created file is checked
+      for (const cid of currentCids) {
+        if (!this.rollupMap.has(cid)) candidateCids.add(cid);
+      }
+    }
+
+    const changedEntries: Array<{ entry: ParsedDbEntry; isSub: boolean }> = [];
+    let subFlagUpdated = false;
+
+    for (const cid of candidateCids) {
+      const dbPath = path.join(this.conversationsDir, `${cid}.db`);
+      const dbInfo = safeStatInfo(dbPath);
+      if (dbInfo.mtimeMs <= 0) continue;
+      const walInfo = walSet.has(cid) ? safeWalInfo(dbPath) : { mtimeMs: 0, size: 0 };
+      const existing = this.rollupMap.get(cid);
+      const isSub = summaries.get(cid)?.isSubagent ?? existing?.isSubagent ?? false;
+
+      if (
+        existing &&
+        existing.dbMtimeMs === dbInfo.mtimeMs &&
+        existing.dbSize === dbInfo.size &&
+        existing.walMtimeMs === walInfo.mtimeMs &&
+        existing.walSize === walInfo.size
+      ) {
+        if (existing.isSubagent !== isSub) {
+          existing.isSubagent = isSub;
+          subFlagUpdated = true;
+          if (this.cacheDb) {
+            try {
+              this.cacheDb
+                .prepare("UPDATE conv_rollup_index SET is_subagent = ? WHERE cid = ?")
+                .run(isSub ? 1 : 0, cid);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        continue;
+      }
+
+      const parsed = this.parseConversationDb(cid, dbPath, isSub);
+      if (parsed) {
+        changedEntries.push({ entry: parsed, isSub });
+      }
+    }
+
+    if (changedEntries.length === 0) {
+      if (subFlagUpdated) this.rollupVersion += 1;
+      return;
+    }
+
+    // Apply incremental rollup update; fall back to full rebuild if cross-DB ownership preemption occurs
+    changedEntries.sort(
+      (a, b) =>
+        (a.isSub ? 1 : 0) - (b.isSub ? 1 : 0) ||
+        a.entry.firstTs - b.entry.firstTs ||
+        a.entry.cid.localeCompare(b.entry.cid)
+    );
+    const updatedRollups: RollupDbEntry[] = [];
+    const newOwnerRows: Array<{ key: string; cid: string; firstTs: number }> = [];
+
+    for (const { entry, isSub } of changedEntries) {
+      const tupleMap = new Map<string, RollupTuple>();
+      let callsCount = 0;
+      let dedupDropped = 0;
+      const localSeen = new Set<string>();
+
+      for (const c of entry.calls) {
+        if (localSeen.has(c.dedupKey)) {
+          dedupDropped += 1;
+          continue;
+        }
+        localSeen.add(c.dedupKey);
+
+        const owner = this.lookupDedupOwner(c.dedupKey);
+        if (owner && owner.cid !== entry.cid) {
+          const ownerIsSub =
+            this.rollupMap.get(owner.cid)?.isSubagent ??
+            summaries.get(owner.cid)?.isSubagent ??
+            false;
+          const mySub = isSub ? 1 : 0;
+          const ownSub = ownerIsSub ? 1 : 0;
+          const preempts =
+            mySub < ownSub ||
+            (mySub === ownSub &&
+              (entry.firstTs < owner.firstTs ||
+                (entry.firstTs === owner.firstTs && entry.cid.localeCompare(owner.cid) < 0)));
+          if (preempts) {
+            this.rebuildAllRollups();
+            return;
+          }
+          dedupDropped += 1;
+          continue;
+        }
+
+        if (!owner) {
+          const own = { cid: entry.cid, firstTs: entry.firstTs };
+          this.dedupOwners.set(c.dedupKey, own);
+          newOwnerRows.push({ key: c.dedupKey, cid: entry.cid, firstTs: entry.firstTs });
+        }
+
+        const dateStr = c.ts > 0 ? toLocalDateStr(c.ts) : "unknown";
+        const key = `${dateStr}\0${c.model}`;
+        let t = tupleMap.get(key);
+        if (!t) {
+          t = [dateStr, c.model, 0, 0, 0, 0, 0, 0];
+          tupleMap.set(key, t);
+        }
+        t[2] += 1;
+        t[3] += c.uncached;
+        t[4] += c.cached;
+        t[5] += c.output;
+        t[6] += c.thinking;
+        t[7] += c.visibleOutput;
+        callsCount += 1;
+      }
+
+      const nextRollup: RollupDbEntry = {
+        cid: entry.cid,
+        dbMtimeMs: entry.dbMtimeMs,
+        dbSize: entry.dbSize,
+        walMtimeMs: entry.walMtimeMs,
+        walSize: entry.walSize,
+        firstTs: entry.firstTs,
+        lastTs: entry.lastTs,
+        isSubagent: isSub,
+        callsCount,
+        dedupDropped,
+        tuples: [...tupleMap.values()],
+      };
+      this.rollupMap.set(entry.cid, nextRollup);
+      updatedRollups.push(nextRollup);
+    }
+
+    this.rollupVersion += 1;
+
+    if (this.cacheDb && updatedRollups.length > 0) {
+      try {
+        this.cacheDb.exec("BEGIN IMMEDIATE");
+        const upStmt = this.cacheDb.prepare(
+          `INSERT INTO conv_rollup_index (
+            cid, schema_ver, db_mtime_ms, db_size, wal_mtime_ms, wal_size,
+            first_ts, last_ts, is_subagent, calls_count, dedup_dropped, rollup_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(cid) DO UPDATE SET
+            schema_ver = excluded.schema_ver,
+            db_mtime_ms = excluded.db_mtime_ms,
+            db_size = excluded.db_size,
+            wal_mtime_ms = excluded.wal_mtime_ms,
+            wal_size = excluded.wal_size,
+            first_ts = excluded.first_ts,
+            last_ts = excluded.last_ts,
+            is_subagent = excluded.is_subagent,
+            calls_count = excluded.calls_count,
+            dedup_dropped = excluded.dedup_dropped,
+            rollup_json = excluded.rollup_json`
+        );
+        for (const r of updatedRollups) {
+          upStmt.run(
+            r.cid,
+            ROLLUP_CACHE_SCHEMA_VER,
+            r.dbMtimeMs,
+            r.dbSize,
+            r.walMtimeMs,
+            r.walSize,
+            r.firstTs,
+            r.lastTs,
+            r.isSubagent ? 1 : 0,
+            r.callsCount,
+            r.dedupDropped,
+            JSON.stringify(r.tuples)
+          );
+        }
+        if (newOwnerRows.length > 0) {
+          const owStmt = this.cacheDb.prepare(
+            `INSERT OR IGNORE INTO dedup_key_owners (dedup_key, owner_cid, first_ts) VALUES (?, ?, ?)`
+          );
+          for (const ow of newOwnerRows) {
+            owStmt.run(ow.key, ow.cid, ow.firstTs);
+          }
+        }
+        this.cacheDb.exec("COMMIT");
+      } catch {
+        try {
+          this.cacheDb.exec("ROLLBACK");
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private ensureRollupReady(forceFullSweep = false): void {
+    if (!this.rollupLoaded) {
+      const loaded = this.loadRollupFromDisk();
+      if (!loaded) {
+        this.rebuildAllRollups();
+        return;
+      }
+    }
+    this.syncRollupIncremental(forceFullSweep);
+  }
+
+  private computeGroupTokens24h(nowSec: number, includeSubagents: boolean): { gemini: number; "3p": number } {
+    const minuteBucket = Math.floor(nowSec / 60);
+    if (
+      this.groupTokens24hCache &&
+      this.groupTokens24hCache.rollupVersion === this.rollupVersion &&
+      this.groupTokens24hCache.minuteBucket === minuteBucket &&
+      this.groupTokens24hCache.includeSubagents === includeSubagents
+    ) {
+      return this.groupTokens24hCache.value;
+    }
+
+    const start24hSec = nowSec - 86_400;
+    const recentEntries: Array<{ entry: ParsedDbEntry; isSub: boolean }> = [];
+    for (const r of this.rollupMap.values()) {
+      if (!includeSubagents && r.isSubagent) continue;
+      if (r.lastTs <= 0 || r.lastTs < start24hSec) continue;
+      const dbPath = path.join(this.conversationsDir, `${r.cid}.db`);
+      const parsed = this.parseConversationDb(r.cid, dbPath, r.isSubagent);
+      if (parsed) recentEntries.push({ entry: parsed, isSub: r.isSubagent });
+    }
+
+    recentEntries.sort(
+      (a, b) =>
+        (a.isSub ? 1 : 0) - (b.isSub ? 1 : 0) ||
+        a.entry.firstTs - b.entry.firstTs ||
+        a.entry.cid.localeCompare(b.entry.cid)
+    );
+    const seen = new Set<string>();
+    let gemini = 0;
+    let thirdParty = 0;
+    for (const { entry } of recentEntries) {
+      for (const c of entry.calls) {
+        if (seen.has(c.dedupKey)) continue;
+        seen.add(c.dedupKey);
+        if (c.ts < start24hSec) continue;
+        const grp = classifyQuotaGroup(c.model);
+        const tok = c.totalIn + c.output;
+        if (grp === "3p") thirdParty += tok;
+        else if (grp === "gemini") gemini += tok;
+      }
+    }
+    const value = { gemini, "3p": thirdParty };
+    this.groupTokens24hCache = {
+      rollupVersion: this.rollupVersion,
+      minuteBucket,
+      includeSubagents,
+      value,
+    };
+    return value;
+  }
+
+  public getFastTokenSummary(options?: {
+    range?: TimeRange;
+    includeSubagents?: boolean;
+    forceScan?: boolean;
+  }): FastTokenSummary {
+    this.ensureRollupReady(Boolean(options?.forceScan));
+
+    const range: TimeRange = options?.range ?? "7d";
+    const includeSubagents = options?.includeSubagents ?? true;
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const cutoffSec = getRangeCutoffSec(range, nowSec);
+    const cutoffDateStr = cutoffSec > 0 ? toLocalDateStr(cutoffSec) : "";
+    const cutoff7dDateStr = toLocalDateStr(getRangeCutoffSec("7d", nowSec));
+
+    let conversationCount = 0;
+    let totalCalls = 0;
+    let totalInput = 0;
+    let cacheRead = 0;
+    let uncachedInput = 0;
+    let totalOutput = 0;
+    let visibleOutput = 0;
+    let totalThinking = 0;
+    let deduplicatedRows = 0;
+    let group7dGemini = 0;
+    let group7d3p = 0;
+
+    const dayMap = new Map<
+      string,
+      {
+        date: string;
+        calls: number;
+        cacheRead: number;
+        uncachedInput: number;
+        totalInput: number;
+        output: number;
+        thinking: number;
+      }
+    >();
+
+    const modelMap = new Map<
+      string,
+      {
+        model: string;
+        quotaGroup: QuotaGroupKey;
+        calls: number;
+        totalInput: number;
+        cacheRead: number;
+        uncachedInput: number;
+        output: number;
+        thinking: number;
+      }
+    >();
+
+    for (const entry of this.rollupMap.values()) {
+      if (!includeSubagents && entry.isSubagent) continue;
+
+      if (cutoffSec === 0 || entry.lastTs === 0 || entry.lastTs >= cutoffSec) {
+        deduplicatedRows += entry.dedupDropped;
+      }
+
+      let convMatched = false;
+      for (const [dateStr, model, calls, uncached, cached, output, thinking, visOut] of entry.tuples) {
+        // Accumulate 7d group tokens for pace conversion
+        if (dateStr !== "unknown" && dateStr >= cutoff7dDateStr) {
+          const grp = classifyQuotaGroup(model);
+          const tok = uncached + cached + output;
+          if (grp === "3p") group7d3p += tok;
+          else if (grp === "gemini") group7dGemini += tok;
+        }
+
+        if (cutoffSec > 0 && (dateStr === "unknown" || dateStr < cutoffDateStr)) {
+          continue;
+        }
+
+        convMatched = true;
+        const totIn = uncached + cached;
+        totalCalls += calls;
+        totalInput += totIn;
+        cacheRead += cached;
+        uncachedInput += uncached;
+        totalOutput += output;
+        visibleOutput += visOut;
+        totalThinking += thinking;
+
+        if (dateStr !== "unknown") {
+          let d = dayMap.get(dateStr);
+          if (!d) {
+            d = {
+              date: dateStr,
+              calls: 0,
+              cacheRead: 0,
+              uncachedInput: 0,
+              totalInput: 0,
+              output: 0,
+              thinking: 0,
+            };
+            dayMap.set(dateStr, d);
+          }
+          d.calls += calls;
+          d.cacheRead += cached;
+          d.uncachedInput += uncached;
+          d.totalInput += totIn;
+          d.output += output;
+          d.thinking += thinking;
+        }
+
+        let m = modelMap.get(model);
+        if (!m) {
+          m = {
+            model,
+            quotaGroup: classifyQuotaGroup(model),
+            calls: 0,
+            totalInput: 0,
+            cacheRead: 0,
+            uncachedInput: 0,
+            output: 0,
+            thinking: 0,
+          };
+          modelMap.set(model, m);
+        }
+        m.calls += calls;
+        m.totalInput += totIn;
+        m.cacheRead += cached;
+        m.uncachedInput += uncached;
+        m.output += output;
+        m.thinking += thinking;
+      }
+
+      if (convMatched) {
+        conversationCount += 1;
+      }
+    }
+
+    const dailySeries = [...dayMap.values()]
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .map((d) => ({
+        ...d,
+        totalTokens: d.totalInput + d.output,
+        hitRate: d.totalInput > 0 ? d.cacheRead / d.totalInput : 0,
+      }));
+
+    const models = [...modelMap.values()]
+      .map((m) => ({
+        ...m,
+        totalTokens: m.totalInput + m.output,
+        hitRate: m.totalInput > 0 ? m.cacheRead / m.totalInput : 0,
+      }))
+      .sort((a, b) => b.totalTokens - a.totalTokens);
+
+    const totalTokens = totalInput + totalOutput;
+    const activeDays = dailySeries.length;
+    const groupTokens24h = this.computeGroupTokens24h(nowSec, includeSubagents);
+
+    return {
+      meta: {
+        range,
+        includeSubagents,
+        generatedAt: new Date(nowMs).toISOString(),
+        localLogCapturedAtMs: nowMs,
+        timezone: getLocalTimeZone(),
+        rollupVersion: this.rollupVersion,
+      },
+      kpi: {
+        conversationCount,
+        totalCalls,
+        totalInput,
+        cacheRead,
+        uncachedInput,
+        hitRate: totalInput > 0 ? cacheRead / totalInput : 0,
+        totalOutput,
+        visibleOutput,
+        totalThinking,
+        totalTokens,
+        avgDailyTokens: activeDays > 0 ? Math.round(totalTokens / activeDays) : totalTokens,
+        activeDays,
+        deduplicatedRows,
+      },
+      dailySeries,
+      models,
+      groupTokens24h,
+      groupTokensCycle7d: { gemini: group7dGemini, "3p": group7d3p },
+    };
   }
 
   public getLastActivityMs(): number {

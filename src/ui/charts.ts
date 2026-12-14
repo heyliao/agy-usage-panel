@@ -1,8 +1,8 @@
 /**
- * Zero-dependency SVG chart helpers following dataviz standards:
- * - Single Y axis only (no dual-axis charts)
- * - Rounded top corners on stacked bars, 2px gap between segments
- * - Dashed recessive grid lines & hover column highlight
+ * Zero-dependency SVG chart & composition bar helpers:
+ * - Single Y axis (2 ticks: 0 / max), 2px gap between stacked segments
+ * - 1-day range renders a crisp horizontal composition bar instead of a lonely pillar
+ * - Single delegated listener on container for hover & tooltip
  */
 
 export function formatTokens(n: number): string {
@@ -10,12 +10,6 @@ export function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(Math.round(n));
-}
-
-export function formatUsd(n: number): string {
-  if (n >= 100) return `$${n.toFixed(1)}`;
-  if (n >= 1) return `$${n.toFixed(2)}`;
-  return `$${n.toFixed(3)}`;
 }
 
 export function escapeHtml(str: string): string {
@@ -43,7 +37,7 @@ export function showTooltip(ev: MouseEvent, html: string): void {
   el.hidden = false;
   const pad = 12;
   const x = Math.min(window.innerWidth - 290, ev.clientX + pad);
-  const y = Math.min(window.innerHeight - 135, ev.clientY + pad);
+  const y = Math.min(window.innerHeight - 150, ev.clientY + pad);
   el.style.left = `${Math.max(8, x)}px`;
   el.style.top = `${Math.max(8, y)}px`;
 }
@@ -59,10 +53,10 @@ export interface DailyPoint {
   cacheRead: number;
   uncachedInput: number;
   totalInput: number;
-  hitRate: number;
   output: number;
-  cost: number;
-  savings: number;
+  thinking: number;
+  totalTokens: number;
+  hitRate: number;
 }
 
 export function niceCeil(val: number): number {
@@ -77,27 +71,63 @@ export function niceCeil(val: number): number {
   return 10 * pow;
 }
 
+function renderSingleDayComposition(container: HTMLElement, d: DailyPoint): void {
+  const total = Math.max(1, d.totalTokens);
+  const cachedPct = (d.cacheRead / total) * 100;
+  const uncachedPct = (d.uncachedInput / total) * 100;
+  const outPct = (d.output / total) * 100;
+
+  container.innerHTML = `
+    <div class="single-day-comp">
+      <div class="comp-bar" aria-label="Token 构成比例">
+        ${cachedPct > 0 ? `<div class="comp-seg cached" style="width:${cachedPct.toFixed(2)}%"></div>` : ""}
+        ${uncachedPct > 0 ? `<div class="comp-seg uncached" style="width:${uncachedPct.toFixed(2)}%"></div>` : ""}
+        ${outPct > 0 ? `<div class="comp-seg output" style="width:${Math.max(0.6, outPct).toFixed(2)}%"></div>` : ""}
+      </div>
+      <div class="comp-rows">
+        <div class="comp-row">
+          <span class="comp-key"><i class="swatch" style="background:var(--bar-cached)"></i>缓存命中</span>
+          <span class="comp-val">${formatTokens(d.cacheRead)} <span class="comp-pct">${cachedPct.toFixed(1)}%</span></span>
+        </div>
+        <div class="comp-row">
+          <span class="comp-key"><i class="swatch" style="background:var(--bar-uncached)"></i>新输入</span>
+          <span class="comp-val">${formatTokens(d.uncachedInput)} <span class="comp-pct">${uncachedPct.toFixed(1)}%</span></span>
+        </div>
+        <div class="comp-row">
+          <span class="comp-key"><i class="swatch" style="background:var(--good)"></i>输出</span>
+          <span class="comp-val">${formatTokens(d.output)} <span class="comp-pct">${outPct.toFixed(1)}%</span></span>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 export function renderDailyTokensBarChart(
   container: HTMLElement,
   data: DailyPoint[]
 ): void {
   if (data.length === 0) {
-    container.innerHTML = `<div class="empty-box">该时间范围内暂无调用数据</div>`;
+    container.innerHTML = `<div class="empty-box">暂无调用数据</div>`;
+    return;
+  }
+
+  if (data.length === 1) {
+    renderSingleDayComposition(container, data[0]);
     return;
   }
 
   const W = 560;
-  const H = 220;
-  const padL = 56;
-  const padR = 16;
-  const padT = 16;
-  const padB = 26;
+  const H = 200;
+  const padL = 54;
+  const padR = 14;
+  const padT = 14;
+  const padB = 28;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
   const rawMax = Math.max(1, ...data.map((d) => d.cacheRead + d.uncachedInput));
   const yMax = niceCeil(rawMax);
-  const ticks = [0, 0.5, 1];
+  const ticks = [0, 1];
   const stepX = plotW / data.length;
   const barW = Math.max(6, Math.min(34, stepX - 6));
 
@@ -106,7 +136,7 @@ export function renderDailyTokensBarChart(
       const y = padT + plotH * (1 - t);
       const dash = t === 0 ? "" : ` stroke-dasharray="2 3"`;
       return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--grid-line)" stroke-width="1"${dash}/>
-      <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" class="axis-text">${formatTokens(yMax * t)}</text>`;
+      <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" class="axis-text">${formatTokens(yMax * t)}</text>`;
     })
     .join("");
 
@@ -134,7 +164,7 @@ export function renderDailyTokensBarChart(
       const anchor = idx === data.length - 1 && cx + 18 > W ? "end" : "middle";
       const lblX = anchor === "end" ? W - 4 : cx;
       const xLabel = showLbl
-        ? `<text x="${lblX.toFixed(1)}" y="${H - 7}" text-anchor="${anchor}" class="axis-text">${escapeHtml(d.date.slice(5))}</text>`
+        ? `<text x="${lblX.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}" class="axis-text">${escapeHtml(d.date.slice(5))}</text>`
         : "";
 
       return `
@@ -149,28 +179,47 @@ export function renderDailyTokensBarChart(
 
   container.innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="chart-svg">${gridSvg}${barsSvg}</svg>`;
 
-  container.querySelectorAll<SVGGElement>(".bar-hit").forEach((g) => {
-    const hoverRect = g.querySelector<SVGRectElement>(".col-hover");
-    g.addEventListener("mouseenter", () => {
-      if (hoverRect) hoverRect.setAttribute("opacity", "1");
-    });
-    g.addEventListener("mousemove", (ev) => {
-      const idx = Number(g.dataset.idx);
-      const d = data[idx];
-      if (!d) return;
-      showTooltip(
-        ev,
-        `<div class="tt-title">${escapeHtml(d.date)}</div>
-         <div class="tt-row"><span>总输入 Token</span><strong>${formatTokens(d.totalInput)}</strong></div>
-         <div class="tt-row"><span>缓存命中</span><strong>${formatTokens(d.cacheRead)} (${(d.hitRate * 100).toFixed(1)}%)</strong></div>
-         <div class="tt-row"><span>未命中输入</span><strong>${formatTokens(d.uncachedInput)}</strong></div>
-         <div class="tt-row"><span>输出 Token（含思考）</span><strong>${formatTokens(d.output)}</strong></div>
-         <div class="tt-row"><span>调用与估算花费</span><strong>${d.calls} 次 / ${formatUsd(d.cost)}</strong></div>`
-      );
-    });
-    g.addEventListener("mouseleave", () => {
-      if (hoverRect) hoverRect.setAttribute("opacity", "0");
+  const svg = container.querySelector<SVGSVGElement>("svg.chart-svg");
+  if (!svg) return;
+
+  let activeHover: SVGRectElement | null = null;
+  svg.addEventListener("mousemove", (ev) => {
+    const target = ev.target as Element | null;
+    const hit = target?.closest<SVGGElement>(".bar-hit");
+    if (!hit) {
+      if (activeHover) {
+        activeHover.setAttribute("opacity", "0");
+        activeHover = null;
+      }
       hideTooltip();
-    });
+      return;
+    }
+    const hoverRect = hit.querySelector<SVGRectElement>(".col-hover");
+    if (hoverRect && hoverRect !== activeHover) {
+      if (activeHover) activeHover.setAttribute("opacity", "0");
+      hoverRect.setAttribute("opacity", "1");
+      activeHover = hoverRect;
+    }
+    const idx = Number(hit.dataset.idx);
+    const d = data[idx];
+    if (!d) return;
+    const thinkingPart = d.thinking > 0 ? `（含思考 ${formatTokens(d.thinking)}）` : "";
+    showTooltip(
+      ev,
+      `<div class="tt-title">${escapeHtml(d.date)}</div>
+       <div class="tt-row"><span>总消耗</span><strong>${formatTokens(d.totalTokens)}</strong></div>
+       <div class="tt-row"><span>缓存命中</span><strong>${formatTokens(d.cacheRead)} (${(d.hitRate * 100).toFixed(1)}%)</strong></div>
+       <div class="tt-row"><span>新输入</span><strong>${formatTokens(d.uncachedInput)}</strong></div>
+       <div class="tt-row"><span>输出${thinkingPart}</span><strong>${formatTokens(d.output)}</strong></div>
+       <div class="tt-row"><span>调用次数</span><strong>${d.calls.toLocaleString()} 次</strong></div>`
+    );
+  });
+
+  svg.addEventListener("mouseleave", () => {
+    if (activeHover) {
+      activeHover.setAttribute("opacity", "0");
+      activeHover = null;
+    }
+    hideTooltip();
   });
 }

@@ -89,6 +89,33 @@ export interface CollectorStatus {
   deviceHash: string;
 }
 
+export interface FastBucketPoint {
+  capturedAtMs: number;
+  remainingFraction: number;
+  resetTimeMs: number;
+}
+
+export interface FastBucketRawSeries {
+  bucketId: string;
+  groupKey: QuotaBucketGroup;
+  groupName: string;
+  window: QuotaWindow;
+  remainingFraction: number;
+  resetTimeMs: number;
+  resetTimeIso: string;
+  capturedAtMs: number;
+  points: FastBucketPoint[];
+}
+
+export interface FastPaceInputs {
+  latestCapturedAtMs: number | null;
+  officialQuotaCapturedAtMs: number | null;
+  lastLatencyMs: number;
+  lastError: string;
+  consecutiveFailures: number;
+  buckets: FastBucketRawSeries[];
+}
+
 export type LeaseAcquireResult =
   | { acquired: true; consecutiveFailures: number }
   | { acquired: false; reason: "leased" | "interval" | "backoff"; waitMs: number };
@@ -170,6 +197,12 @@ export class QuotaStore {
       CREATE INDEX IF NOT EXISTS idx_quota_buckets_snapshot
         ON quota_buckets(snapshot_id);
 
+      CREATE INDEX IF NOT EXISTS idx_quota_buckets_bucket_time_cov
+        ON quota_buckets(bucket_id, captured_at_ms, remaining_fraction, reset_time_ms);
+
+      CREATE INDEX IF NOT EXISTS idx_raw_snapshots_status_time
+        ON raw_snapshots(status, captured_at_ms DESC, id DESC);
+
       CREATE TABLE IF NOT EXISTS collector_lease (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         owner_pid INTEGER NOT NULL DEFAULT 0,
@@ -211,8 +244,10 @@ export class QuotaStore {
   private ensureSnapshotTimestampColumns(): void {
     const cols = this.db.prepare("PRAGMA table_info(raw_snapshots)").all() as Array<{ name: string }>;
     const existing = new Set(cols.map((c) => c.name));
+    let addedQuotaTs = false;
     if (!existing.has("quota_captured_at_ms")) {
       this.db.exec("ALTER TABLE raw_snapshots ADD COLUMN quota_captured_at_ms INTEGER NOT NULL DEFAULT 0");
+      addedQuotaTs = true;
     }
     if (!existing.has("local_log_captured_at_ms")) {
       this.db.exec("ALTER TABLE raw_snapshots ADD COLUMN local_log_captured_at_ms INTEGER NOT NULL DEFAULT 0");
@@ -220,7 +255,9 @@ export class QuotaStore {
     if (!existing.has("local_log_latest_call_ms")) {
       this.db.exec("ALTER TABLE raw_snapshots ADD COLUMN local_log_latest_call_ms INTEGER NOT NULL DEFAULT 0");
     }
-    this.db.exec("UPDATE raw_snapshots SET quota_captured_at_ms = captured_at_ms WHERE quota_captured_at_ms = 0");
+    if (addedQuotaTs) {
+      this.db.exec("UPDATE raw_snapshots SET quota_captured_at_ms = captured_at_ms WHERE quota_captured_at_ms = 0");
+    }
   }
 
   public close(): void {
@@ -794,6 +831,103 @@ export class QuotaStore {
       okSnapshots: counts.ok_cnt ?? 0,
       errorSnapshots: counts.err_cnt ?? 0,
       deviceHash: this.deviceHash,
+    };
+  }
+
+  public queryFastPaceInputs(nowMs = Date.now()): FastPaceInputs {
+    const lease = this.db
+      .prepare(
+        `SELECT consecutive_failures, last_error, last_latency_ms
+         FROM collector_lease WHERE id = 1`
+      )
+      .get() as
+      | { consecutive_failures: number; last_error: string; last_latency_ms: number }
+      | undefined;
+
+    const latest = this.db
+      .prepare(
+        `SELECT id, captured_at_ms, quota_captured_at_ms
+         FROM raw_snapshots
+         WHERE status = 'ok'
+         ORDER BY captured_at_ms DESC, id DESC
+         LIMIT 1`
+      )
+      .get() as
+      | { id: number; captured_at_ms: number; quota_captured_at_ms: number }
+      | undefined;
+
+    if (!latest) {
+      return {
+        latestCapturedAtMs: null,
+        officialQuotaCapturedAtMs: null,
+        lastLatencyMs: lease?.last_latency_ms ?? 0,
+        lastError: lease?.last_error ?? "",
+        consecutiveFailures: lease?.consecutive_failures ?? 0,
+        buckets: [],
+      };
+    }
+
+    const latestRows = this.db
+      .prepare(
+        `SELECT bucket_id, group_key, group_name, window,
+                remaining_fraction, reset_time_ms, reset_time_iso, captured_at_ms
+         FROM quota_buckets
+         WHERE snapshot_id = ?
+         ORDER BY id ASC`
+      )
+      .all(latest.id) as Array<{
+      bucket_id: string;
+      group_key: QuotaBucketGroup;
+      group_name: string;
+      window: QuotaWindow;
+      remaining_fraction: number;
+      reset_time_ms: number;
+      reset_time_iso: string;
+      captured_at_ms: number;
+    }>;
+
+    const anchorMs = Math.max(latest.captured_at_ms, nowMs);
+    const pointStmt = this.db.prepare(
+      `SELECT captured_at_ms, remaining_fraction, reset_time_ms
+       FROM quota_buckets
+       WHERE bucket_id = ? AND captured_at_ms >= ?
+       ORDER BY captured_at_ms ASC`
+    );
+
+    const buckets: FastBucketRawSeries[] = latestRows.map((r) => {
+      const lookbackMs =
+        r.window === "weekly" ? 26 * 3_600_000 : 6 * 3_600_000;
+      const startMs = Math.max(0, anchorMs - lookbackMs);
+      const rawPoints = pointStmt.all(r.bucket_id, startMs) as Array<{
+        captured_at_ms: number;
+        remaining_fraction: number;
+        reset_time_ms: number;
+      }>;
+      const points: FastBucketPoint[] = rawPoints.map((p) => ({
+        capturedAtMs: p.captured_at_ms,
+        remainingFraction: p.remaining_fraction,
+        resetTimeMs: p.reset_time_ms,
+      }));
+      return {
+        bucketId: r.bucket_id,
+        groupKey: r.group_key,
+        groupName: r.group_name,
+        window: r.window,
+        remainingFraction: r.remaining_fraction,
+        resetTimeMs: r.reset_time_ms,
+        resetTimeIso: r.reset_time_iso,
+        capturedAtMs: r.captured_at_ms,
+        points,
+      };
+    });
+
+    return {
+      latestCapturedAtMs: latest.captured_at_ms,
+      officialQuotaCapturedAtMs: latest.quota_captured_at_ms || latest.captured_at_ms,
+      lastLatencyMs: lease?.last_latency_ms ?? 0,
+      lastError: lease?.last_error ?? "",
+      consecutiveFailures: lease?.consecutive_failures ?? 0,
+      buckets,
     };
   }
 }
