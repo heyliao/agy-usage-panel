@@ -1270,32 +1270,36 @@ test("Post-stop delayed deduction is detected when 1m snapshots continue after c
   assert.ok(report.events.some((e) => e.kind === "post_stop_delayed_deduction"));
 });
 
-test("computeFastQuotaSummary computes burn rate, runway, suggested daily %, token conversion, reset isolation, and idle 5h sentinel", () => {
-  const nowMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+test("computeFastQuotaSummary computes day-based net burn rate (no bounce inflation or hourly extrapolation), todayUsedPct, runway, suggested daily %, token conversion, and idle 5h sentinel", () => {
   const hourMs = 3_600_000;
-  const resetWeeklyMs = nowMs + 4 * 24 * hourMs; // 4 days left in 7d cycle
+  // Use local 14:00 so todayMidnight is cleanly 14h before nowMs
+  const nowDate = new Date(2026, 11, 14, 14, 0, 0);
+  const nowMs = nowDate.getTime();
+  const midnightMs = new Date(2026, 11, 14, 0, 0, 0).getTime();
+  const resetWeeklyMs = nowMs + 4 * 24 * hourMs; // 4 days left => 3 days elapsed in 7d cycle
 
-  // Simulate a reset 28h ago, then steady drop over last 24h:
-  // Before reset: 20% -> after reset: 100% -> 24h ago: 92% -> now: 60% (drop 32% in 24h => 32%/day, while remaining 60% / 4d = 15%/day => will_deplete!)
+  // 1) Multi-day heavy usage: remaining 40% (used 60% over 3 days => 20%/day), suggested = 40%/4d = 10%/day => will_deplete!
+  // At 24h ago: 0.72 -> now: 0.40 (recent24hNetDropPct = 32%). At local midnight: 0.55 -> now: 0.40 (todayUsedPct = 15%).
   const geminiWeeklyPoints = [
-    { capturedAtMs: nowMs - 30 * hourMs, remainingFraction: 0.2, resetTimeMs: nowMs - 28 * hourMs },
-    { capturedAtMs: nowMs - 27 * hourMs, remainingFraction: 1.0, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 24 * hourMs, remainingFraction: 0.92, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 20 * hourMs, remainingFraction: 0.92 - (0.32 * 4) / 24, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 16 * hourMs, remainingFraction: 0.92 - (0.32 * 8) / 24, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 12 * hourMs, remainingFraction: 0.76, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 8 * hourMs, remainingFraction: 0.92 - (0.32 * 16) / 24, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 4 * hourMs, remainingFraction: 0.92 - (0.32 * 20) / 24, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs, remainingFraction: 0.6, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 30 * hourMs, remainingFraction: 0.76, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 24 * hourMs, remainingFraction: 0.72, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: midnightMs - 60_000, remainingFraction: 0.55, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: midnightMs + 2 * hourMs, remainingFraction: 0.50, resetTimeMs: resetWeeklyMs },
+    // Pre-deduction bounce: 0.50 -> 0.45 -> 0.50 should NOT inflate net consumption
+    { capturedAtMs: midnightMs + 3 * hourMs, remainingFraction: 0.45, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: midnightMs + 3 * hourMs + 60_000, remainingFraction: 0.50, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs, remainingFraction: 0.40, resetTimeMs: resetWeeklyMs },
   ];
 
-  // 3p-weekly: 88% remaining, 4 days left (suggested 22%/day), dropped 4% in last 24h => safe!
+  // 2) Day-1 intraday usage (reset 4h ago, used 5% today with bounces) => must report 5%/day (NOT 30%/day!)
+  const intradayResetMs = nowMs - 4 * hourMs + 7 * 24 * hourMs;
   const pWeeklyPoints = [
-    { capturedAtMs: nowMs - 24 * hourMs, remainingFraction: 0.92, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 18 * hourMs, remainingFraction: 0.91, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 12 * hourMs, remainingFraction: 0.90, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs - 6 * hourMs, remainingFraction: 0.89, resetTimeMs: resetWeeklyMs },
-    { capturedAtMs: nowMs, remainingFraction: 0.88, resetTimeMs: resetWeeklyMs },
+    { capturedAtMs: nowMs - 6 * hourMs, remainingFraction: 0.15, resetTimeMs: nowMs - 4 * hourMs },
+    { capturedAtMs: nowMs - 4 * hourMs, remainingFraction: 1.0, resetTimeMs: intradayResetMs },
+    { capturedAtMs: nowMs - 3 * hourMs, remainingFraction: 0.99, resetTimeMs: intradayResetMs },
+    { capturedAtMs: nowMs - 2 * hourMs, remainingFraction: 0.97, resetTimeMs: intradayResetMs },
+    { capturedAtMs: nowMs - 2 * hourMs + 60_000, remainingFraction: 0.985, resetTimeMs: intradayResetMs },
+    { capturedAtMs: nowMs, remainingFraction: 0.95, resetTimeMs: intradayResetMs },
   ];
 
   const summary = computeFastQuotaSummary(
@@ -1311,7 +1315,7 @@ test("computeFastQuotaSummary computes burn rate, runway, suggested daily %, tok
           groupKey: "gemini",
           groupName: "Gemini Models",
           window: "weekly",
-          remainingFraction: 0.6,
+          remainingFraction: 0.4,
           resetTimeMs: resetWeeklyMs,
           resetTimeIso: new Date(resetWeeklyMs).toISOString(),
           capturedAtMs: nowMs,
@@ -1322,9 +1326,9 @@ test("computeFastQuotaSummary computes burn rate, runway, suggested daily %, tok
           groupKey: "3p",
           groupName: "Claude and GPT",
           window: "weekly",
-          remainingFraction: 0.88,
-          resetTimeMs: resetWeeklyMs,
-          resetTimeIso: new Date(resetWeeklyMs).toISOString(),
+          remainingFraction: 0.95,
+          resetTimeMs: intradayResetMs,
+          resetTimeIso: new Date(intradayResetMs).toISOString(),
           capturedAtMs: nowMs,
           points: pWeeklyPoints,
         },
@@ -1342,8 +1346,8 @@ test("computeFastQuotaSummary computes burn rate, runway, suggested daily %, tok
       ],
     },
     {
-      gemini: { tokens24h: 32_000_000, tokensCycle7d: 40_000_000 },
-      "3p": { tokens24h: 4_000_000, tokensCycle7d: 12_000_000 },
+      gemini: { tokens24h: 32_000_000, tokensCycle7d: 60_000_000 },
+      "3p": { tokens24h: 5_000_000, tokensCycle7d: 5_000_000 },
     },
     nowMs
   );
@@ -1351,16 +1355,19 @@ test("computeFastQuotaSummary computes burn rate, runway, suggested daily %, tok
   const gCard = summary.buckets.find((b) => b.bucketId === "gemini-weekly")!;
   assert.equal(gCard.runwayStatus, "will_deplete");
   assert.equal(gCard.willLastUntilReset, false);
-  assert.ok(Math.abs(gCard.effectiveRatePctPerDay - 32) < 0.2);
-  assert.ok(Math.abs(gCard.suggestedDailyPct - 15) < 0.1);
+  assert.ok(Math.abs(gCard.effectiveRatePctPerDay - 20) < 0.1);
+  assert.ok(Math.abs(gCard.todayUsedPct - 15) < 0.1);
+  assert.ok(Math.abs(gCard.recent24hNetDropPct - 32) < 0.1);
+  assert.ok(Math.abs(gCard.suggestedDailyPct - 10) < 0.1);
   assert.ok(gCard.estimatedTokensPer1Pct !== null && Math.abs(gCard.estimatedTokensPer1Pct - 1_000_000) < 10_000);
-  assert.ok(gCard.suggestedDailyTokens !== null && Math.abs(gCard.suggestedDailyTokens - 15_000_000) < 200_000);
+  assert.ok(gCard.suggestedDailyTokens !== null && Math.abs(gCard.suggestedDailyTokens - 10_000_000) < 150_000);
 
   const pCard = summary.buckets.find((b) => b.bucketId === "3p-weekly")!;
   assert.equal(pCard.runwayStatus, "safe");
   assert.equal(pCard.willLastUntilReset, true);
-  assert.ok(Math.abs(pCard.effectiveRatePctPerDay - 4) < 0.1);
-  assert.ok(Math.abs(pCard.suggestedDailyPct - 22) < 0.1);
+  assert.equal(pCard.rateSource, "today");
+  assert.ok(Math.abs(pCard.effectiveRatePctPerDay - 5) < 0.05);
+  assert.ok(Math.abs(pCard.todayUsedPct - 5) < 0.05);
 
   const p5h = summary.buckets.find((b) => b.bucketId === "3p-5h")!;
   assert.equal(p5h.isIdle5hSentinel, true);

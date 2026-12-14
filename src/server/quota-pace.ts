@@ -15,6 +15,8 @@ export interface BucketPaceCard {
   remainingFraction: number;
   remainingPct: number;
   usedPct: number;
+  todayUsedPct: number;
+  recent24hNetDropPct: number;
   resetTimeMs: number;
   resetTimeIso: string;
   isIdle5hSentinel: boolean;
@@ -27,9 +29,10 @@ export interface BucketPaceCard {
   cycleRatePctPerDay: number;
   cycleDropPct: number;
   cycleElapsedHours: number;
+  cycleElapsedDays: number;
   effectiveRatePctPerHour: number;
   effectiveRatePctPerDay: number;
-  rateSource: "24h" | "2h" | "cycle" | "none";
+  rateSource: "today" | "24h" | "2h" | "cycle" | "none";
   suggestedHourlyPct: number;
   suggestedDailyPct: number;
   paceRatio: number | null;
@@ -87,6 +90,19 @@ function findCurrentCyclePoints(points: FastBucketPoint[], window: QuotaWindow):
   return points.slice(startIdx);
 }
 
+function findAnchorFractionAtOrBefore(points: FastBucketPoint[], targetMs: number): number | null {
+  if (points.length === 0) return null;
+  let candidate: number | null = null;
+  for (let i = 0; i < points.length; i += 1) {
+    if (points[i].capturedAtMs <= targetMs) {
+      candidate = points[i].remainingFraction;
+    } else {
+      break;
+    }
+  }
+  return candidate;
+}
+
 function downsampleSparkline(
   points: FastBucketPoint[],
   maxPoints = 36
@@ -129,6 +145,13 @@ export function computeFastQuotaSummary(
   groupTokens?: GroupTokenWindowStats,
   nowMs = Date.now()
 ): FastQuotaSummary {
+  const localNow = new Date(nowMs);
+  const todayMidnightMs = new Date(
+    localNow.getFullYear(),
+    localNow.getMonth(),
+    localNow.getDate()
+  ).getTime();
+
   const buckets: BucketPaceCard[] = inputs.buckets.map((b) => {
     const windowMs = b.window === "weekly" ? WEEKLY_WINDOW_MS : FIVE_HOUR_WINDOW_MS;
     const remainingPct = Math.max(0, Math.min(100, b.remainingFraction * 100));
@@ -143,74 +166,73 @@ export function computeFastQuotaSummary(
     const latestMs =
       cyclePoints.length > 0 ? cyclePoints[cyclePoints.length - 1].capturedAtMs : b.capturedAtMs;
 
-    const recentLookbackMs = b.window === "weekly" ? 24 * 3_600_000 : 2 * 3_600_000;
-    const minRecentMs = latestMs - recentLookbackMs;
-
-    let recentDropFrac = 0;
-    let recentActiveHours = 0;
-    for (let i = 1; i < cyclePoints.length; i += 1) {
-      const prev = cyclePoints[i - 1];
-      const curr = cyclePoints[i];
-      if (prev.capturedAtMs < minRecentMs) continue;
-      if (curr.remainingFraction > prev.remainingFraction + 0.005) continue;
-      const dtHours = (curr.capturedAtMs - prev.capturedAtMs) / 3_600_000;
-      if (dtHours <= 0 || dtHours > 6) continue;
-      recentDropFrac += Math.max(0, prev.remainingFraction - curr.remainingFraction);
-      recentActiveHours += dtHours;
-    }
-
-    const recentDropPct = recentDropFrac * 100;
-    const recentRatePctPerHour = recentActiveHours >= 0.05 ? recentDropPct / recentActiveHours : 0;
-    const recentRatePctPerDay = recentRatePctPerHour * 24;
-
     const theoreticalStartMs = b.resetTimeMs > windowMs ? b.resetTimeMs - windowMs : 0;
     const firstCycleMs = cyclePoints.length > 0 ? cyclePoints[0].capturedAtMs : b.capturedAtMs;
     const effectiveCycleStartMs =
       theoreticalStartMs > 0 && theoreticalStartMs <= latestMs
-        ? Math.min(theoreticalStartMs, firstCycleMs)
+        ? theoreticalStartMs
         : firstCycleMs;
     const cycleElapsedHours =
       !isIdle && latestMs > effectiveCycleStartMs
         ? (latestMs - effectiveCycleStartMs) / 3_600_000
         : 0;
+    const cycleElapsedDays = cycleElapsedHours / 24;
     const cycleDropPct = usedPct;
-    const cycleRatePctPerHour =
-      cycleElapsedHours >= 0.05 && cycleDropPct > 0 ? cycleDropPct / cycleElapsedHours : 0;
-    const cycleRatePctPerDay = cycleRatePctPerHour * 24;
+
+    // Net drop since local 00:00 within the current cycle (bounces automatically cancel out)
+    let todayUsedPct = 0;
+    if (!isIdle) {
+      if (effectiveCycleStartMs >= todayMidnightMs) {
+        todayUsedPct = usedPct;
+      } else {
+        const atMidnight = findAnchorFractionAtOrBefore(cyclePoints, todayMidnightMs);
+        const startFrac =
+          atMidnight !== null
+            ? atMidnight
+            : cyclePoints.length > 0
+            ? cyclePoints[0].remainingFraction
+            : b.remainingFraction;
+        todayUsedPct = Math.max(0, (startFrac - b.remainingFraction) * 100);
+      }
+    }
+
+    // Net drop over the last 24h natural window within the current cycle
+    let recent24hNetDropPct = 0;
+    if (!isIdle && cyclePoints.length > 0) {
+      const start24h = findAnchorFractionAtOrBefore(cyclePoints, latestMs - 24 * 3_600_000);
+      const anchor24hFrac = start24h !== null ? start24h : cyclePoints[0].remainingFraction;
+      recent24hNetDropPct = Math.max(0, (anchor24hFrac - b.remainingFraction) * 100);
+    }
 
     let effectiveRatePctPerHour = 0;
+    let effectiveRatePctPerDay = 0;
     let rateSource: BucketPaceCard["rateSource"] = "none";
 
     if (!isIdle) {
       if (b.window === "weekly") {
-        if (recentActiveHours >= 6 && recentRatePctPerHour > 1e-5) {
-          effectiveRatePctPerHour = recentRatePctPerHour;
-          rateSource = "24h";
-        } else if (recentActiveHours >= 0.5 && recentRatePctPerHour > 1e-5 && cycleElapsedHours < 6) {
-          effectiveRatePctPerHour = recentRatePctPerHour;
-          rateSource = "24h";
-        } else if (cycleElapsedHours >= 0.1 && cycleRatePctPerHour > 1e-5) {
-          effectiveRatePctPerHour = cycleRatePctPerHour;
-          rateSource = "cycle";
-        } else if (recentRatePctPerHour > 1e-5) {
-          effectiveRatePctPerHour = recentRatePctPerHour;
-          rateSource = "24h";
+        // Compute strictly by calendar days elapsed (floor at 1 day so intraday usage is never extrapolated)
+        const effectiveDays = Math.max(1, cycleElapsedDays);
+        effectiveRatePctPerDay = cycleDropPct / effectiveDays;
+        effectiveRatePctPerHour = effectiveRatePctPerDay / 24;
+        if (cycleDropPct > 1e-5 || cycleElapsedHours >= 0.25) {
+          rateSource = cycleElapsedDays <= 1 ? "today" : "cycle";
         }
       } else {
-        if (recentActiveHours >= 0.25 && recentRatePctPerHour > 1e-5) {
-          effectiveRatePctPerHour = recentRatePctPerHour;
-          rateSource = "2h";
-        } else if (cycleElapsedHours >= 0.05 && cycleRatePctPerHour > 1e-5) {
-          effectiveRatePctPerHour = cycleRatePctPerHour;
+        // 5h window: floor at 1 hour so short bursts aren't magnified wildly
+        const effectiveHours = Math.max(1, cycleElapsedHours);
+        effectiveRatePctPerHour = cycleDropPct / effectiveHours;
+        effectiveRatePctPerDay = effectiveRatePctPerHour * 24;
+        if (cycleDropPct > 1e-5 || cycleElapsedHours >= 0.05) {
           rateSource = "cycle";
-        } else if (recentRatePctPerHour > 1e-5) {
-          effectiveRatePctPerHour = recentRatePctPerHour;
-          rateSource = "2h";
         }
       }
     }
 
-    const effectiveRatePctPerDay = effectiveRatePctPerHour * 24;
+    const recentRatePctPerDay = recent24hNetDropPct;
+    const recentRatePctPerHour = recent24hNetDropPct / 24;
+    const cycleRatePctPerDay = effectiveRatePctPerDay;
+    const cycleRatePctPerHour = effectiveRatePctPerHour;
+
     const suggestedHourlyPct =
       remainingHoursBeforeReset > 0 ? remainingPct / remainingHoursBeforeReset : 0;
     const suggestedDailyPct =
@@ -227,8 +249,8 @@ export function computeFastQuotaSummary(
     let suggestedDailyTokens: number | null = null;
     if (groupTokens && b.window === "weekly" && !isIdle) {
       const grp = b.groupKey === "3p" ? groupTokens["3p"] : groupTokens.gemini;
-      if (recentDropPct >= 0.5 && grp.tokens24h > 0) {
-        estimatedTokensPer1Pct = grp.tokens24h / recentDropPct;
+      if (recent24hNetDropPct >= 0.5 && grp.tokens24h > 0) {
+        estimatedTokensPer1Pct = grp.tokens24h / recent24hNetDropPct;
       } else if (cycleDropPct >= 0.5 && grp.tokensCycle7d > 0) {
         estimatedTokensPer1Pct = grp.tokensCycle7d / cycleDropPct;
       }
@@ -264,7 +286,7 @@ export function computeFastQuotaSummary(
       shortfallHours = remainingHoursBeforeReset;
       verdictText = `已耗尽，距重置还需等待 ${formatHoursShort(remainingHoursBeforeReset)}`;
     } else if (effectiveRatePctPerHour <= 1e-5) {
-      if (remainingPct >= 99.9 && cycleElapsedHours < 0.25 && recentActiveHours < 0.25) {
+      if (remainingPct >= 99.9 && cycleElapsedHours < 0.25) {
         runwayStatus = "insufficient";
         willLastUntilReset = null;
         verdictText = "刚开始采集，暂未检测到额度消耗";
@@ -304,6 +326,8 @@ export function computeFastQuotaSummary(
       remainingFraction: b.remainingFraction,
       remainingPct,
       usedPct,
+      todayUsedPct,
+      recent24hNetDropPct,
       resetTimeMs: b.resetTimeMs,
       resetTimeIso: b.resetTimeIso,
       isIdle5hSentinel: isIdle,
@@ -316,6 +340,7 @@ export function computeFastQuotaSummary(
       cycleRatePctPerDay,
       cycleDropPct,
       cycleElapsedHours,
+      cycleElapsedDays,
       effectiveRatePctPerHour,
       effectiveRatePctPerDay,
       rateSource,
@@ -331,12 +356,11 @@ export function computeFastQuotaSummary(
       projectedRemainingAtResetPct,
       shortfallHours,
       verdictText,
-      sampleHours: Math.max(recentActiveHours, cycleElapsedHours),
+      sampleHours: cycleElapsedHours,
       sparkline: downsampleSparkline(cyclePoints, 36),
     };
   });
 
-  // Stable order: gemini-weekly, 3p-weekly, gemini-5h, 3p-5h
   const order: Record<string, number> = {
     "gemini-weekly": 0,
     "3p-weekly": 1,

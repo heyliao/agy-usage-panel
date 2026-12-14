@@ -896,7 +896,7 @@ export class QuotaStore {
 
     const buckets: FastBucketRawSeries[] = latestRows.map((r) => {
       const lookbackMs =
-        r.window === "weekly" ? 26 * 3_600_000 : 6 * 3_600_000;
+        r.window === "weekly" ? 36 * 3_600_000 : 6 * 3_600_000;
       const startMs = Math.max(0, anchorMs - lookbackMs);
       const rawPoints = pointStmt.all(r.bucket_id, startMs) as Array<{
         captured_at_ms: number;

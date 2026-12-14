@@ -70,15 +70,18 @@ interface BucketPaceCard {
   remainingFraction: number;
   remainingPct: number;
   usedPct: number;
+  todayUsedPct: number;
+  recent24hNetDropPct: number;
   resetTimeMs: number;
   resetTimeIso: string;
   isIdle5hSentinel: boolean;
   capturedAtMs: number;
   remainingHoursBeforeReset: number;
   remainingDaysBeforeReset: number;
+  cycleElapsedDays: number;
   effectiveRatePctPerHour: number;
   effectiveRatePctPerDay: number;
-  rateSource: "24h" | "2h" | "cycle" | "none";
+  rateSource: "today" | "24h" | "2h" | "cycle" | "none";
   suggestedHourlyPct: number;
   suggestedDailyPct: number;
   paceRatio: number | null;
@@ -231,9 +234,10 @@ function runwaySummaryParts(b: BucketPaceCard): { label: string; detail: string 
 }
 
 function rateSourceLabel(src: BucketPaceCard["rateSource"]): string {
+  if (src === "today") return "今日净耗";
   if (src === "24h") return "近24h";
   if (src === "2h") return "近2h";
-  if (src === "cycle") return "本周期均值";
+  if (src === "cycle") return "本周期日均";
   return "暂无样本";
 }
 
@@ -293,9 +297,16 @@ function renderProviderPanel(params: {
       weekly.suggestedDailyTokens !== null
         ? `<span class="pace-tok">≈ ${formatTokens(weekly.suggestedDailyTokens)}</span>`
         : "";
+    const isIntraday = weekly.cycleElapsedDays <= 1;
+    const rateLabel = isIntraday ? "今日消耗" : "日均消耗";
+    const todayHint = !isIntraday
+      ? `<span class="pace-tok">今日 ${weekly.todayUsedPct.toFixed(1)}%</span>`
+      : "";
     const paceTitle = [
-      `当前消耗 ${weekly.effectiveRatePctPerHour.toFixed(2)}%/时（${rateSourceLabel(weekly.rateSource)}）`,
-      `建议上限 ${weekly.suggestedHourlyPct.toFixed(2)}%/时`,
+      `今日净耗 ${weekly.todayUsedPct.toFixed(1)}%`,
+      `本周期已用 ${weekly.usedPct.toFixed(1)}%（已过 ${weekly.cycleElapsedDays.toFixed(1)} 天，日均 ${weekly.effectiveRatePctPerDay.toFixed(1)}%/天）`,
+      `近24h净耗 ${weekly.recent24hNetDropPct.toFixed(1)}%`,
+      `每日建议上限 ${weekly.suggestedDailyPct.toFixed(1)}%/天`,
       weekly.estimatedTokensPer1Pct !== null
         ? `约 ${formatTokens(weekly.estimatedTokensPer1Pct)} Tokens / 1%`
         : "",
@@ -308,10 +319,11 @@ function renderProviderPanel(params: {
       <div class="pace-compare" title="${escapeHtml(paceTitle)}">
         <div class="pace-cols">
           <div class="pace-col">
-            <span class="pace-label">当前速度</span>
+            <span class="pace-label">${rateLabel}</span>
             <div class="pace-val-row">
               <span class="pace-num ${rateCls}">${rateVal}%</span>
               <span class="pace-unit">/天</span>
+              ${todayHint}
             </div>
           </div>
           <div class="pace-col">
