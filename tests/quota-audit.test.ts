@@ -15,7 +15,13 @@ import {
   solveHuberNNLS,
 } from "../src/server/quota-audit-engine.js";
 import { computeFastQuotaSummary } from "../src/server/quota-pace.js";
-import { QuotaCollector, computeBackoffMs, parseAgyUsageJson } from "../src/server/quota-collector.js";
+import {
+  QuotaCollector,
+  buildAgyInvocationCandidates,
+  computeBackoffMs,
+  parseAgyUsageJson,
+  runAgyUsage,
+} from "../src/server/quota-collector.js";
 import {
   QuotaStore,
   sanitizeText,
@@ -1509,4 +1515,162 @@ test("QuotaStore.queryFastPaceInputs + computeFastQuotaSummary handles 5,000 sna
   } finally {
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
+});
+
+test("buildAgyInvocationCandidates orders Windows exe, quoted cmd, and cmd.exe fallback", () => {
+  const localAppData = "C:\\Users\\Alice Smith\\AppData\\Local";
+  const exePath = `${localAppData}\\agy\\bin\\agy.exe`;
+  const cmdPath = `${localAppData}\\agy\\bin\\agy.cmd`;
+  const candidates = buildAgyInvocationCandidates({
+    platform: "win32",
+    env: { LOCALAPPDATA: localAppData },
+    homeDir: "C:\\Users\\Alice Smith",
+    existsSync: (p) => p === exePath || p === cmdPath,
+  });
+
+  assert.equal(candidates.length, 4);
+  assert.deepEqual(candidates[0], { file: "agy", args: ["usage", "--json"] });
+  assert.deepEqual(candidates[1], { file: exePath, args: ["usage", "--json"] });
+  assert.deepEqual(candidates[2], {
+    file: "cmd.exe",
+    args: ["/d", "/s", "/c", `""${cmdPath}" usage --json"`],
+    windowsVerbatimArguments: true,
+  });
+  assert.deepEqual(candidates[3], {
+    file: "cmd.exe",
+    args: ["/d", "/c", "agy", "usage", "--json"],
+  });
+});
+
+test("runAgyUsage falls back on Windows ENOENT to LOCALAPPDATA agy.exe without reaching cmd.exe", async () => {
+  const localAppData = "C:\\Users\\Alice\\AppData\\Local";
+  const exePath = `${localAppData}\\agy\\bin\\agy.exe`;
+  const calls: string[] = [];
+
+  const res = await runAgyUsage({
+    platform: "win32",
+    env: { LOCALAPPDATA: localAppData },
+    homeDir: "C:\\Users\\Alice",
+    existsSync: (p) => p === exePath,
+    exec: async (inv) => {
+      calls.push(inv.file);
+      if (inv.file === "agy") {
+        const err = new Error("spawn agy ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      }
+      if (inv.file === exePath) {
+        return { stdout: '{"status":"SUCCESS"}' };
+      }
+      throw new Error(`unexpected call: ${inv.file}`);
+    },
+  });
+
+  assert.equal(res.stdout, '{"status":"SUCCESS"}');
+  assert.deepEqual(calls, ["agy", exePath]);
+});
+
+test("runAgyUsage falls back to cmd.exe /d /c agy when no known Windows path exists", async () => {
+  const calls: Array<{ file: string; args: string[] }> = [];
+
+  const res = await runAgyUsage({
+    platform: "win32",
+    env: {},
+    homeDir: "C:\\Users\\Alice",
+    existsSync: () => false,
+    exec: async (inv) => {
+      calls.push({ file: inv.file, args: inv.args });
+      if (inv.file === "agy") {
+        const err = new Error("spawn agy ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      }
+      return { stdout: '{"status":"SUCCESS"}' };
+    },
+  });
+
+  assert.equal(res.stdout, '{"status":"SUCCESS"}');
+  assert.deepEqual(calls, [
+    { file: "agy", args: ["usage", "--json"] },
+    { file: "cmd.exe", args: ["/d", "/c", "agy", "usage", "--json"] },
+  ]);
+});
+
+test("runAgyUsage does not fall back on non-ENOENT runtime errors", async () => {
+  let calls = 0;
+  await assert.rejects(
+    runAgyUsage({
+      platform: "win32",
+      env: {},
+      homeDir: "C:\\Users\\Alice",
+      existsSync: () => false,
+      exec: async () => {
+        calls += 1;
+        throw new Error("429 RESOURCE_EXHAUSTED");
+      },
+    }),
+    /429 RESOURCE_EXHAUSTED/
+  );
+  assert.equal(calls, 1);
+});
+
+test("runAgyUsage throws actionable install hint when all Windows candidates are not found", async () => {
+  await assert.rejects(
+    runAgyUsage({
+      platform: "win32",
+      env: {},
+      homeDir: "C:\\Users\\Alice",
+      existsSync: () => false,
+      exec: async (inv) => {
+        if (inv.file === "agy") {
+          const err = new Error("spawn agy ENOENT") as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        }
+        const err = new Error("Command failed: cmd.exe") as NodeJS.ErrnoException & {
+          stderr: string;
+        };
+        err.stderr = "'agy' 不是内部或外部命令，也不是可运行的程序或批处理文件。";
+        throw err;
+      },
+    }),
+    /irm https:\/\/antigravity\.google\/cli\/install\.ps1 \| iex/
+  );
+});
+
+test("runAgyUsage falls back on macOS/Linux ENOENT to /opt/homebrew/bin/agy", async () => {
+  const calls: string[] = [];
+  const res = await runAgyUsage({
+    platform: "darwin",
+    env: {},
+    homeDir: "/Users/alice",
+    existsSync: (p) => p === "/opt/homebrew/bin/agy",
+    exec: async (inv) => {
+      calls.push(inv.file);
+      if (inv.file === "agy") {
+        const err = new Error("spawn agy ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      }
+      return { stdout: '{"status":"SUCCESS"}' };
+    },
+  });
+  assert.equal(res.stdout, '{"status":"SUCCESS"}');
+  assert.deepEqual(calls, ["agy", "/opt/homebrew/bin/agy"]);
+});
+
+test("buildAgyInvocationCandidates puts AGY_CLI_PATH override before bare agy", () => {
+  const custom = "D:\\tools\\custom-agy.cmd";
+  const candidates = buildAgyInvocationCandidates({
+    platform: "win32",
+    env: { AGY_CLI_PATH: custom },
+    homeDir: "C:\\Users\\Alice",
+    existsSync: () => false,
+  });
+  assert.deepEqual(candidates[0], {
+    file: "cmd.exe",
+    args: ["/d", "/s", "/c", `""${custom}" usage --json"`],
+    windowsVerbatimArguments: true,
+  });
+  assert.deepEqual(candidates[1], { file: "agy", args: ["usage", "--json"] });
 });

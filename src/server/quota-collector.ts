@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import {
   type ParsedBucketInput,
@@ -136,11 +139,213 @@ export function computeBackoffMs(consecutiveFailures: number, isRateLimited: boo
   return Math.min(15 * 60_000, 30_000 * Math.pow(2, step));
 }
 
-export async function defaultAgyFetcher(): Promise<{ stdout: string; stderr?: string }> {
-  return execFileAsync("agy", ["usage", "--json"], {
+const AGY_USAGE_ARGS = ["usage", "--json"] as const;
+const AGY_NOT_FOUND_RE =
+  /\bENOENT\b|is not recognized as an internal or external command|不是内部或外部命令|The system cannot find the (?:file|path) specified|系统找不到指定的(?:文件|路径)/i;
+
+export interface AgyInvocation {
+  file: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+export interface ResolveAgyOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  existsSync?: (p: string) => boolean;
+}
+
+export type AgyExecFn = (inv: AgyInvocation) => Promise<{ stdout: string; stderr?: string }>;
+
+function getEnvValue(env: NodeJS.ProcessEnv, key: string, platform: NodeJS.Platform): string {
+  const direct = env[key];
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  if (platform === "win32") {
+    const target = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === target && typeof v === "string" && v.length > 0) {
+        return v;
+      }
+    }
+  }
+  return "";
+}
+
+function toInvocation(binPath: string, platform: NodeJS.Platform, comspec: string): AgyInvocation {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(binPath)) {
+    return {
+      file: comspec,
+      args: ["/d", "/s", "/c", `""${binPath}" usage --json"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { file: binPath, args: [...AGY_USAGE_ARGS] };
+}
+
+export function buildAgyInvocationCandidates(options?: ResolveAgyOptions): AgyInvocation[] {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
+  const homeDir = options?.homeDir ?? os.homedir();
+  const existsSync = options?.existsSync ?? fs.existsSync;
+  const comspec = getEnvValue(env, "ComSpec", platform) || "cmd.exe";
+
+  const seen = new Set<string>();
+  const candidates: AgyInvocation[] = [];
+  const pushUnique = (inv: AgyInvocation): void => {
+    const key = `${inv.file}\0${inv.args.join("\0")}\0${Boolean(inv.windowsVerbatimArguments)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(inv);
+  };
+
+  // Step A: explicit override
+  const customPath = (
+    getEnvValue(env, "AGY_CLI_PATH", platform) || getEnvValue(env, "AGY_BIN", platform)
+  ).trim();
+  if (customPath) {
+    pushUnique(toInvocation(customPath, platform, comspec));
+  }
+
+  // Step B: fast path
+  pushUnique({ file: "agy", args: [...AGY_USAGE_ARGS] });
+
+  // Step C: known install paths (filtered by existsSync)
+  const knownPaths: string[] = [];
+  if (platform === "win32") {
+    const localAppData =
+      getEnvValue(env, "LOCALAPPDATA", platform) ||
+      (homeDir ? path.win32.join(homeDir, "AppData", "Local") : "");
+    const appData =
+      getEnvValue(env, "APPDATA", platform) ||
+      (homeDir ? path.win32.join(homeDir, "AppData", "Roaming") : "");
+    const programFiles = getEnvValue(env, "ProgramFiles", platform);
+
+    if (localAppData) {
+      knownPaths.push(
+        path.win32.join(localAppData, "agy", "bin", "agy.exe"),
+        path.win32.join(localAppData, "agy", "bin", "agy.cmd"),
+        path.win32.join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
+        path.win32.join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
+        path.win32.join(localAppData, "Programs", "Antigravity", "resources", "app", "bin", "agy.exe"),
+        path.win32.join(localAppData, "Programs", "Antigravity", "resources", "app", "bin", "agy.cmd"),
+        path.win32.join(localAppData, "Microsoft", "WinGet", "Links", "agy.exe")
+      );
+    }
+    if (homeDir) {
+      knownPaths.push(
+        path.win32.join(homeDir, ".local", "bin", "agy.exe"),
+        path.win32.join(homeDir, ".local", "bin", "agy.cmd"),
+        path.win32.join(homeDir, "scoop", "shims", "agy.exe"),
+        path.win32.join(homeDir, "scoop", "shims", "agy.cmd")
+      );
+    }
+    if (appData) {
+      knownPaths.push(path.win32.join(appData, "npm", "agy.cmd"));
+    }
+    if (programFiles) {
+      knownPaths.push(
+        path.win32.join(programFiles, "Antigravity", "bin", "agy.exe"),
+        path.win32.join(programFiles, "Antigravity", "bin", "agy.cmd")
+      );
+    }
+  } else {
+    if (homeDir) {
+      knownPaths.push(path.posix.join(homeDir, ".local", "bin", "agy"));
+    }
+    knownPaths.push("/opt/homebrew/bin/agy", "/usr/local/bin/agy");
+  }
+
+  for (const p of knownPaths) {
+    if (existsSync(p)) {
+      pushUnique(toInvocation(p, platform, comspec));
+    }
+  }
+
+  // Step D: Windows cmd.exe PATH+PATHEXT fallback
+  if (platform === "win32") {
+    pushUnique({
+      file: comspec,
+      args: ["/d", "/c", "agy", ...AGY_USAGE_ARGS],
+    });
+  }
+
+  return candidates;
+}
+
+function isAgyNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; message?: unknown; stderr?: unknown };
+  if (e.code === "ENOENT" || e.code === "EINVAL") return true;
+  const combined = [
+    typeof e.message === "string" ? e.message : "",
+    typeof e.stderr === "string" ? e.stderr : "",
+  ].join("\n");
+  return AGY_NOT_FOUND_RE.test(combined);
+}
+
+const defaultExecAgy: AgyExecFn = async (inv) => {
+  return execFileAsync(inv.file, inv.args, {
     encoding: "utf-8",
     timeout: 20_000,
     maxBuffer: 2 * 1024 * 1024,
+    windowsHide: true,
+    ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+};
+
+export async function runAgyUsage(
+  options?: ResolveAgyOptions & {
+    exec?: AgyExecFn;
+    onResolved?: (inv: AgyInvocation) => void;
+  }
+): Promise<{ stdout: string; stderr?: string }> {
+  const platform = options?.platform ?? process.platform;
+  const execFn = options?.exec ?? defaultExecAgy;
+  const candidates = buildAgyInvocationCandidates(options);
+  let lastNotFoundErr: unknown = null;
+
+  for (const inv of candidates) {
+    try {
+      const res = await execFn(inv);
+      options?.onResolved?.(inv);
+      return res;
+    } catch (err) {
+      if (isAgyNotFoundError(err)) {
+        lastNotFoundErr = err;
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  const hint =
+    platform === "win32"
+      ? "agy CLI not found (ENOENT). Install via PowerShell: irm https://antigravity.google/cli/install.ps1 | iex (or set AGY_CLI_PATH)"
+      : "agy CLI not found (ENOENT). Install via: curl -fsSL https://antigravity.google/cli/install.sh | bash (or set AGY_CLI_PATH)";
+  const error = new Error(
+    hint,
+    lastNotFoundErr !== null ? { cause: lastNotFoundErr } : undefined
+  ) as NodeJS.ErrnoException;
+  error.code = "ENOENT";
+  throw error;
+}
+
+let cachedInvocation: AgyInvocation | null = null;
+
+export async function defaultAgyFetcher(): Promise<{ stdout: string; stderr?: string }> {
+  if (cachedInvocation) {
+    try {
+      return await defaultExecAgy(cachedInvocation);
+    } catch (err) {
+      if (!isAgyNotFoundError(err)) throw err;
+      cachedInvocation = null;
+    }
+  }
+  return runAgyUsage({
+    onResolved: (inv) => {
+      cachedInvocation = inv;
+    },
   });
 }
 
