@@ -287,9 +287,13 @@ function isAgyNotFoundError(err: unknown): boolean {
 const defaultExecAgy: AgyExecFn = async (inv) => {
   return execFileAsync(inv.file, inv.args, {
     encoding: "utf-8",
-    timeout: 20_000,
+    timeout: 60_000,
     maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
+    env: {
+      ...process.env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+    },
     ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
 };
@@ -377,7 +381,7 @@ export class QuotaCollector {
     this.activeIntervalMs = options?.activeIntervalMs ?? 60_000;
     this.warmIntervalMs = options?.warmIntervalMs ?? 60_000;
     this.idleIntervalMs = options?.idleIntervalMs ?? 60_000;
-    this.leaseMs = options?.leaseMs ?? 30_000;
+    this.leaseMs = options?.leaseMs ?? 75_000;
     this.forceGuardMs = options?.forceGuardMs ?? 10_000;
     this.initialDelayMs = options?.initialDelayMs ?? 2_000;
   }
